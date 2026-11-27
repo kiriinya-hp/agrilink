@@ -106,6 +106,17 @@ let alertConfig = {
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
   telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
   webhookUrl: process.env.ALERT_WEBHOOK_URL || '',
+  // WhatsApp via CallMeBot (free) — https://www.callmebot.com/blog/free-api-whatsapp-messages/
+  whatsappPhone: process.env.WHATSAPP_PHONE || '',       // e.g. +254712345678
+  whatsappApiKey: process.env.CALLMEBOT_API_KEY || '',   // from CallMeBot activation
+  // Email via Resend (free 100/day) — https://resend.com
+  resendApiKey: process.env.RESEND_API_KEY || '',
+  emailFrom: process.env.EMAIL_FROM || 'alerts@agrishamba.com',
+  emailTo: process.env.EMAIL_TO || '',                   // your Gmail or any email
+  // SMS via Africa's Talking (free sandbox for Kenya) — https://africastalking.com
+  atApiKey: process.env.AT_API_KEY || '',
+  atUsername: process.env.AT_USERNAME || 'sandbox',      // 'sandbox' for testing
+  atPhone: process.env.AT_PHONE || '',                   // e.g. +254712345678
   notifyOnWarning: false,
   notifyOnRecovery: true,
   cooldownMinutes: 5
@@ -241,6 +252,88 @@ function postRequest(urlString, bodyBuffer, headers = {}) {
   });
 }
 
+// ── WhatsApp via CallMeBot (free, no npm needed) ──────────────────────────────
+async function sendWhatsAppAlert({ title, message }) {
+  if (!alertConfig.whatsappPhone || !alertConfig.whatsappApiKey) return null;
+  try {
+    const phone = encodeURIComponent(alertConfig.whatsappPhone.trim());
+    const apikey = encodeURIComponent(alertConfig.whatsappApiKey.trim());
+    const text = encodeURIComponent(`🚨 ${title}\n\n${message}\n\n📡 ${TARGET_BASE}`);
+    const url = `https://api.callmebot.com/whatsapp.php?phone=${phone}&text=${text}&apikey=${apikey}`;
+    return new Promise((resolve) => {
+      const req = https.get(url, { timeout: 10000 }, (res) => {
+        let body = '';
+        res.on('data', c => body += c);
+        res.on('end', () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, statusCode: res.statusCode, body }));
+      });
+      req.on('error', err => resolve({ ok: false, error: err.message }));
+      req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'Timeout' }); });
+    });
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+// ── Email via Resend API (free 100 emails/day) ────────────────────────────────
+async function sendEmailAlert({ title, message }) {
+  if (!alertConfig.resendApiKey || !alertConfig.emailTo) return null;
+  try {
+    const isDown = title.includes('DOWN') || title.includes('DEGRADED');
+    const color = isDown ? '#ef4444' : title.includes('RECOVERED') ? '#10b981' : '#f59e0b';
+    const html = `
+<div style="font-family:sans-serif;max-width:560px;margin:auto;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden">
+  <div style="background:${color};padding:16px 24px;">
+    <h2 style="color:#fff;margin:0;font-size:1.1rem;">🚨 ${title}</h2>
+  </div>
+  <div style="padding:24px;background:#0f172a;color:#e2e8f0;font-size:0.95rem;line-height:1.6;">
+    <pre style="white-space:pre-wrap;margin:0 0 16px;">${message}</pre>
+    <a href="${TARGET_BASE}" style="display:inline-block;background:${color};color:#fff;padding:8px 16px;border-radius:4px;text-decoration:none;">Open AgriShamba →</a>
+  </div>
+  <div style="padding:12px 24px;background:#1e293b;color:#64748b;font-size:0.8rem;">AgriShamba SRE NOC Monitor • ${new Date().toUTCString()}</div>
+</div>`;
+    const payload = Buffer.from(JSON.stringify({
+      from: alertConfig.emailFrom || 'alerts@agrishamba.com',
+      to: [alertConfig.emailTo.trim()],
+      subject: title,
+      html
+    }), 'utf8');
+    const res = await postRequest('https://api.resend.com/emails', payload, {
+      'Authorization': `Bearer ${alertConfig.resendApiKey.trim()}`,
+      'Content-Type': 'application/json'
+    });
+    return res;
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+// ── SMS via Africa's Talking (great for Kenya 🇰🇪, free sandbox) ──────────────
+async function sendSmsAlert({ title, message }) {
+  if (!alertConfig.atApiKey || !alertConfig.atPhone) return null;
+  try {
+    const username = (alertConfig.atUsername || 'sandbox').trim();
+    const isLive = username !== 'sandbox';
+    const apiBase = isLive
+      ? 'https://api.africastalking.com/version1/messaging'
+      : 'https://api.sandbox.africastalking.com/version1/messaging';
+    const smsText = `AgriShamba NOC\n${title}\n${message.slice(0, 140)}`.slice(0, 160);
+    const formBody = new URLSearchParams({
+      username,
+      to: alertConfig.atPhone.trim(),
+      message: smsText
+    }).toString();
+    const payload = Buffer.from(formBody, 'utf8');
+    const res = await postRequest(apiBase, payload, {
+      'apiKey': alertConfig.atApiKey.trim(),
+      'Accept': 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded'
+    });
+    return res;
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
 async function dispatchPhoneAlerts({ title, message, priority = 'high', tags = 'rotating_light' }) {
   const deliveries = [];
 
@@ -276,6 +369,24 @@ async function dispatchPhoneAlerts({ title, message, priority = 'high', tags = '
     }), 'utf8');
     const res = await postRequest(alertConfig.webhookUrl.trim(), payload, { 'Content-Type': 'application/json' });
     deliveries.push({ channel: 'Webhook', ok: res.ok, detail: res.ok ? 'Delivered' : (res.error || `HTTP ${res.statusCode}`) });
+  }
+
+  // WhatsApp via CallMeBot
+  const waRes = await sendWhatsAppAlert({ title, message });
+  if (waRes !== null) {
+    deliveries.push({ channel: 'WhatsApp', ok: waRes.ok, detail: waRes.ok ? 'Sent via CallMeBot' : (waRes.error || `HTTP ${waRes.statusCode}`) });
+  }
+
+  // Email via Resend
+  const emailRes = await sendEmailAlert({ title, message });
+  if (emailRes !== null) {
+    deliveries.push({ channel: 'Email', ok: emailRes.ok, detail: emailRes.ok ? `Sent to ${alertConfig.emailTo}` : (emailRes.error || `HTTP ${emailRes.statusCode}`) });
+  }
+
+  // SMS via Africa's Talking
+  const smsRes = await sendSmsAlert({ title, message });
+  if (smsRes !== null) {
+    deliveries.push({ channel: 'SMS', ok: smsRes.ok, detail: smsRes.ok ? `SMS sent to ${alertConfig.atPhone}` : (smsRes.error || `HTTP ${smsRes.statusCode}`) });
   }
 
   if (deliveries.length > 0) {
@@ -796,29 +907,85 @@ function renderDashboardHtml() {
   <div class="modal-bg" id="alertsModal">
     <div class="modal">
       <div class="status-row" style="margin-bottom:10px;">
-        <h2 style="margin:0;font-size:1.05rem;">📱 Phone Push Alert Settings</h2>
+        <h2 style="margin:0;font-size:1.05rem;">📱 Alert Channels</h2>
         <button class="btn btn-ghost" onclick="closeModal('alertsModal')">✕</button>
       </div>
-      <div class="field">
-        <label>1. ntfy.sh Topic (Free Instant Android/iOS Push)</label>
-        <input id="ntfyTopic" placeholder="e.g. agrishamba-alerts-2026" />
-      </div>
-      <div class="field">
-        <label>2. Telegram Bot Token (Optional)</label>
-        <input id="tgToken" placeholder="123456:ABC-DEF..." />
-      </div>
-      <div class="field">
-        <label>Telegram Chat ID (Optional)</label>
-        <input id="tgChatId" placeholder="e.g. 987654321" />
-      </div>
-      <div class="field">
-        <label>3. Discord / Slack / Custom Webhook URL (Optional)</label>
-        <input id="webhookUrl" placeholder="https://discord.com/api/webhooks/..." />
-      </div>
+
+      <details open style="margin-bottom:12px;">
+        <summary style="cursor:pointer;font-weight:600;color:#34d399;padding:6px 0;">📲 WhatsApp (Free via CallMeBot)</summary>
+        <div style="padding:8px 0 0 4px;">
+          <div class="field">
+            <label>Your WhatsApp Number (with country code)</label>
+            <input id="waPhone" placeholder="e.g. +254712345678" />
+          </div>
+          <div class="field">
+            <label>CallMeBot API Key <a href="https://www.callmebot.com/blog/free-api-whatsapp-messages/" target="_blank" style="color:#34d399;font-size:0.8rem;">▶ Get Free Key</a></label>
+            <input id="waApiKey" placeholder="e.g. 123456" />
+          </div>
+          <div class="sub" style="color:#94a3b8;margin-bottom:6px;">⚡ To activate: Save the number +34 644 59 97 23 on your phone, then send it the WhatsApp message: <strong>I allow callmebot to send me messages</strong>. You'll receive your API key.</div>
+        </div>
+      </details>
+
+      <details style="margin-bottom:12px;">
+        <summary style="cursor:pointer;font-weight:600;color:#60a5fa;padding:6px 0;">📧 Email (Free via Resend — 100/day)</summary>
+        <div style="padding:8px 0 0 4px;">
+          <div class="field">
+            <label>Resend API Key <a href="https://resend.com/signup" target="_blank" style="color:#60a5fa;font-size:0.8rem;">▶ Sign Up Free</a></label>
+            <input id="resendKey" placeholder="re_xxxxxxxxxxxx" />
+          </div>
+          <div class="field">
+            <label>Send Alerts To (your email)</label>
+            <input id="emailTo" placeholder="e.g. yourname@gmail.com" type="email" />
+          </div>
+          <div class="sub" style="color:#94a3b8;margin-bottom:6px;">⚡ Resend free tier: 100 emails/day, 3,000/month. No credit card needed. Styled HTML alert emails.</div>
+        </div>
+      </details>
+
+      <details style="margin-bottom:12px;">
+        <summary style="cursor:pointer;font-weight:600;color:#f59e0b;padding:6px 0;">💬 SMS — Africa's Talking (Kenya 🇰🇪)</summary>
+        <div style="padding:8px 0 0 4px;">
+          <div class="field">
+            <label>Africa's Talking API Key <a href="https://africastalking.com/sign_up" target="_blank" style="color:#f59e0b;font-size:0.8rem;">▶ Sign Up Free</a></label>
+            <input id="atKey" placeholder="atsk_xxxxxxxxxxxxxxxxxxxxxxxx" />
+          </div>
+          <div class="field">
+            <label>Username (use <strong>sandbox</strong> for testing)</label>
+            <input id="atUser" placeholder="sandbox" />
+          </div>
+          <div class="field">
+            <label>Your Phone Number (with country code)</label>
+            <input id="atPhone" placeholder="e.g. +254712345678" />
+          </div>
+          <div class="sub" style="color:#94a3b8;margin-bottom:6px;">⚡ Sandbox is completely free. Change username to your registered AT username to send live SMS.</div>
+        </div>
+      </details>
+
+      <details style="margin-bottom:12px;">
+        <summary style="cursor:pointer;font-weight:600;color:#a78bfa;padding:6px 0;">🔔 Other Channels (ntfy / Telegram / Webhook)</summary>
+        <div style="padding:8px 0 0 4px;">
+          <div class="field">
+            <label>1. ntfy.sh Topic (Free Instant Android/iOS Push)</label>
+            <input id="ntfyTopic" placeholder="e.g. agrishamba-alerts-2026" />
+          </div>
+          <div class="field">
+            <label>2. Telegram Bot Token (Optional)</label>
+            <input id="tgToken" placeholder="123456:ABC-DEF..." />
+          </div>
+          <div class="field">
+            <label>Telegram Chat ID (Optional)</label>
+            <input id="tgChatId" placeholder="e.g. 987654321" />
+          </div>
+          <div class="field">
+            <label>3. Discord / Slack / Custom Webhook URL (Optional)</label>
+            <input id="webhookUrl" placeholder="https://discord.com/api/webhooks/..." />
+          </div>
+        </div>
+      </details>
+
       <div id="alertSaveMsg" class="sub" style="margin-bottom:10px;color:#34d399;"></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
         <button class="btn btn-ghost" onclick="sendTestAlert()">📲 Send Test Alert</button>
-        <button class="btn" onclick="saveAlerts()">💾 Save</button>
+        <button class="btn" onclick="saveAlerts()">💾 Save All</button>
       </div>
     </div>
   </div>
@@ -894,6 +1061,13 @@ function renderDashboardHtml() {
         document.getElementById('tgToken').value = cfg.telegramBotToken || '';
         document.getElementById('tgChatId').value = cfg.telegramChatId || '';
         document.getElementById('webhookUrl').value = cfg.webhookUrl || '';
+        document.getElementById('waPhone').value = cfg.whatsappPhone || '';
+        document.getElementById('waApiKey').value = cfg.whatsappApiKey || '';
+        document.getElementById('resendKey').value = cfg.resendApiKey || '';
+        document.getElementById('emailTo').value = cfg.emailTo || '';
+        document.getElementById('atKey').value = cfg.atApiKey || '';
+        document.getElementById('atUser').value = cfg.atUsername || 'sandbox';
+        document.getElementById('atPhone').value = cfg.atPhone || '';
       });
     }
 
@@ -902,11 +1076,18 @@ function renderDashboardHtml() {
         ntfyTopic: document.getElementById('ntfyTopic').value,
         telegramBotToken: document.getElementById('tgToken').value,
         telegramChatId: document.getElementById('tgChatId').value,
-        webhookUrl: document.getElementById('webhookUrl').value
+        webhookUrl: document.getElementById('webhookUrl').value,
+        whatsappPhone: document.getElementById('waPhone').value,
+        whatsappApiKey: document.getElementById('waApiKey').value,
+        resendApiKey: document.getElementById('resendKey').value,
+        emailTo: document.getElementById('emailTo').value,
+        atApiKey: document.getElementById('atKey').value,
+        atUsername: document.getElementById('atUser').value,
+        atPhone: document.getElementById('atPhone').value
       };
       const res = await fetch('/api/alerts/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const data = await res.json();
-      document.getElementById('alertSaveMsg').textContent = data.ok ? '✅ Settings saved!' : '❌ Failed';
+      document.getElementById('alertSaveMsg').textContent = data.ok ? '✅ All channels saved!' : '❌ Failed';
     }
 
     async function sendTestAlert() {
