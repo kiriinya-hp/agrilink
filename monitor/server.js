@@ -303,9 +303,23 @@ const BUILTIN_CHECKS = [
   },
   {
     id: 'listings',
-    category: 'Database',
+    category: 'Marketplace',
     name: 'Marketplace & MongoDB',
     path: '/api/listings',
+    expectJsonField: 'success'
+  },
+  {
+    id: 'demands',
+    category: 'Demand & Bids',
+    name: 'Buyer Demands & Bidding',
+    path: '/api/demands',
+    expectJsonField: 'success'
+  },
+  {
+    id: 'chama',
+    category: 'Group Buying',
+    name: 'Chama Pooled Orders',
+    path: '/api/chama/pools',
     expectJsonField: 'success'
   },
   {
@@ -317,7 +331,7 @@ const BUILTIN_CHECKS = [
   },
   {
     id: 'prices',
-    category: 'Analytics',
+    category: 'Market Intel',
     name: 'Commodity Price Ticker',
     path: '/api/market/commodity-prices',
     expectJsonField: 'success'
@@ -330,11 +344,25 @@ const BUILTIN_CHECKS = [
     expectJsonField: 'success'
   },
   {
+    id: 'agronomy',
+    category: 'Agronomy',
+    name: 'Crop Production Benchmarks',
+    path: '/api/agronomy/production-benchmarks',
+    expectJsonField: 'success'
+  },
+  {
     id: 'mpesa',
     category: 'Payments',
     name: 'M-Pesa Daraja Config',
     path: '/api/payments/mpesa/config',
     expectAnyJson: true
+  },
+  {
+    id: 'fx',
+    category: 'FinTech FX',
+    name: 'Multi-Currency Exchange Rates',
+    path: '/api/system/exchange-rates',
+    expectJsonField: 'success'
   },
   {
     id: 'security_guard',
@@ -428,6 +456,16 @@ let state = {
   securityAudit: { grade: 'PENDING', score: 0, total: 5, details: [] },
   lastAlertSentAt: null,
   customChecksCount: customChecks.length,
+  projectAnalytics: {
+    marketplace: { activeListings: 0, totalValueKes: 0, avgPriceKes: 0, categories: [] },
+    demands: { totalDemands: 0, openDemands: 0, totalBids: 0, openVolumeKg: 0 },
+    chama: { activePools: 0, totalMembers: 0, totalTargetKes: 0, totalRaisedKes: 0 },
+    logistics: { driversOnline: 0 },
+    commodities: { count: 0, isLive: false, lastUpdatedEAT: '', topItems: [] },
+    weather: { regionsCount: 0, source: '', forecastDate: '', isLive: false },
+    agronomy: { benchmarksCount: 0 },
+    fintech: { mpesaMode: 'checking', baseCurrency: 'KES', rates: {} }
+  },
   latestResults: [],
   history: [],
   incidents: [],
@@ -850,14 +888,90 @@ async function runHealthCycle(trigger = 'SCHEDULED') {
             healthy = false;
             detail = `Missing JSON field "${check.expectJsonField}"`;
           } else if (check.id === 'listings' && Array.isArray(parsed.listings)) {
-            detail = `HTTP ${res.statusCode} • ${parsed.listings.length} active listings`;
+            const listings = parsed.listings;
+            const catMap = {};
+            const kesRate = Number(state.projectAnalytics?.fintech?.rates?.KES || 130);
+            let totalValueKes = 0;
+            let priceSum = 0;
+            for (const item of listings) {
+              const cat = item.category || 'Other';
+              catMap[cat] = (catMap[cat] || 0) + 1;
+              const rawP = Number(item.unitPrice || item.price || item.pricePerUnit || 0);
+              const pKes = item.unitPrice !== undefined ? rawP * kesRate : rawP;
+              const q = Number(item.availableQty || item.quantity || item.availableQuantity || 1);
+              priceSum += pKes;
+              totalValueKes += pKes * q;
+            }
+            const categories = Object.entries(catMap)
+              .map(([name, count]) => ({ name, count }))
+              .sort((a, b) => b.count - a.count)
+              .slice(0, 6);
+            state.projectAnalytics.marketplace = {
+              activeListings: listings.length,
+              totalValueKes: Math.round(totalValueKes),
+              avgPriceKes: listings.length ? Math.round(priceSum / listings.length) : 0,
+              categories
+            };
+            detail = `HTTP ${res.statusCode} • ${listings.length} active listings`;
+          } else if (check.id === 'demands') {
+            const demands = Array.isArray(parsed.demands) ? parsed.demands : [];
+            const m = parsed.metrics || {};
+            const openCount = demands.filter((d) => (d.status || 'OPEN').toUpperCase() === 'OPEN').length;
+            const totalBids = demands.reduce((sum, d) => sum + (Array.isArray(d.bids) ? d.bids.length : Number(d.bidCount || 0)), 0);
+            state.projectAnalytics.demands = {
+              totalDemands: demands.length,
+              openDemands: typeof m.openDemands === 'number' ? m.openDemands : openCount,
+              totalBids: typeof m.totalBids === 'number' ? m.totalBids : totalBids,
+              openVolumeKg: Number(m.totalVolumeKg || m.openVolumeKg || 0)
+            };
+            detail = `HTTP ${res.statusCode} • ${demands.length} demands • ${state.projectAnalytics.demands.totalBids} bids`;
+          } else if (check.id === 'chama' && Array.isArray(parsed.pools)) {
+            const pools = parsed.pools;
+            const totalMembers = pools.reduce((s, p) => s + (Array.isArray(p.members) ? p.members.length : Number(p.memberCount || 0)), 0);
+            const totalTargetKes = pools.reduce((s, p) => s + Number(p.targetAmount || p.targetKes || 0), 0);
+            const totalRaisedKes = pools.reduce((s, p) => s + Number(p.currentAmount || p.raisedKes || 0), 0);
+            state.projectAnalytics.chama = {
+              activePools: pools.length,
+              totalMembers,
+              totalTargetKes: Math.round(totalTargetKes),
+              totalRaisedKes: Math.round(totalRaisedKes)
+            };
+            detail = `HTTP ${res.statusCode} • ${pools.length} Chama pools`;
           } else if (check.id === 'transporters' && typeof parsed.count === 'number') {
+            state.projectAnalytics.logistics = { driversOnline: parsed.count };
             detail = `HTTP ${res.statusCode} • ${parsed.count} drivers online`;
           } else if (check.id === 'prices') {
-            const count = Array.isArray(parsed.prices) ? parsed.prices.length : (Array.isArray(parsed.data) ? parsed.data.length : 'OK');
-            detail = `HTTP ${res.statusCode} • ${count} commodities`;
+            const items = Array.isArray(parsed.commodities) ? parsed.commodities : (Array.isArray(parsed.prices) ? parsed.prices : (Array.isArray(parsed.data) ? parsed.data : []));
+            state.projectAnalytics.commodities = {
+              count: items.length,
+              isLive: Boolean(parsed.isLive),
+              lastUpdatedEAT: parsed.lastUpdatedEAT || parsed.lastUpdated || '',
+              topItems: items.slice(0, 6).map((c) => ({
+                name: c.name || c.commodity || c.crop || 'Commodity',
+                price: Number(c.price || c.wholesalePrice || c.currentPrice || 0),
+                unit: c.unit || 'kg',
+                trend: c.trend || c.change || ''
+              }))
+            };
+            detail = `HTTP ${res.statusCode} • ${items.length || 'OK'} commodities`;
           } else if (check.id === 'weather') {
-            detail = `HTTP ${res.statusCode} • Weather feed active`;
+            const regionsCount = Array.isArray(parsed.regions) ? parsed.regions.length : (parsed.regions ? Object.keys(parsed.regions).length : 0);
+            state.projectAnalytics.weather = {
+              regionsCount,
+              source: parsed.source || 'Kilimo AI',
+              forecastDate: parsed.aiForecastDate || parsed.lastUpdated || '',
+              isLive: Boolean(parsed.isLive)
+            };
+            detail = `HTTP ${res.statusCode} • ${regionsCount} regions tracked`;
+          } else if (check.id === 'agronomy') {
+            const bCount = Array.isArray(parsed.benchmarks) ? parsed.benchmarks.length : (parsed.benchmarks ? Object.keys(parsed.benchmarks).length : 0);
+            state.projectAnalytics.agronomy = { benchmarksCount: bCount };
+            detail = `HTTP ${res.statusCode} • ${bCount} crop benchmarks`;
+          } else if (check.id === 'fx') {
+            state.projectAnalytics.fintech.baseCurrency = parsed.baseCurrency || 'KES';
+            state.projectAnalytics.fintech.rates = parsed.rates || {};
+            const rateCount = Object.keys(state.projectAnalytics.fintech.rates).length;
+            detail = `HTTP ${res.statusCode} • ${rateCount} FX pairs (${state.projectAnalytics.fintech.baseCurrency})`;
           } else if (check.id === 'health') {
             state.securityAudit = evaluateSecurityHeaders(res.headers);
             const coop = res.headers['cross-origin-opener-policy'] || 'none';
@@ -874,7 +988,8 @@ async function runHealthCycle(trigger = 'SCHEDULED') {
       } else if (healthy && check.expectAnyJson) {
         try {
           const parsed = JSON.parse(res.body);
-          detail = `HTTP ${res.statusCode} • M-Pesa (${parsed.environment || parsed.mode || 'configured'})`;
+          state.projectAnalytics.fintech.mpesaMode = parsed.environment || parsed.mode || 'configured';
+          detail = `HTTP ${res.statusCode} • M-Pesa (${state.projectAnalytics.fintech.mpesaMode})`;
         } catch {
           healthy = false;
           detail = 'Invalid JSON response';
@@ -1011,83 +1126,270 @@ function renderDashboardHtml() {
   <title>AgriShamba SRE NOC — Continuous Monitor &amp; Phone Alerts</title>
   <style>
     :root {
-      --bg: #060911; --panel: #0d1424; --card: #121c30; --border: #22304c;
-      --text: #f8fafc; --muted: #94a3b8; --emerald: #10b981; --amber: #f59e0b; --red: #ef4444; --blue: #38bdf8;
+      --bg: #04070e;
+      --panel: rgba(11, 18, 32, 0.84);
+      --panel-solid: #0b1220;
+      --card: rgba(16, 26, 46, 0.82);
+      --border: rgba(56, 189, 248, 0.14);
+      --border-hi: rgba(16, 185, 129, 0.38);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --emerald: #10b981;
+      --emerald-bright: #34d399;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --blue: #38bdf8;
+      --violet: #a78bfa;
+      --in-oklab: ;
+      --shadow-soft: 0 4px 20px rgba(0, 0, 0, 0.35), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+      --shadow-glow: 0 10px 36px rgba(16, 185, 129, 0.12), 0 4px 16px rgba(0, 0, 0, 0.45);
+    }
+    @supports (background: linear-gradient(in oklab, white, black)) {
+      :root { --in-oklab: in oklab; }
     }
     * { box-sizing: border-box; }
     body {
-      margin: 0; font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
-      background: radial-gradient(circle at top right, #0b242c 0%, var(--bg) 52%);
-      color: var(--text); padding: 20px;
+      margin: 0;
+      font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(circle at 12% 8%, rgba(16, 185, 129, 0.14) 0%, transparent 40%),
+        radial-gradient(circle at 88% 12%, rgba(56, 189, 248, 0.12) 0%, transparent 42%),
+        radial-gradient(circle at 50% 95%, rgba(167, 139, 250, 0.08) 0%, transparent 45%),
+        radial-gradient(circle, rgba(148, 163, 184, 0.10) 1px, transparent 1.5px);
+      background-size: 100% 100%, 100% 100%, 100% 100%, 28px 28px;
+      background-attachment: fixed;
+      color: var(--text);
+      padding: 20px;
+      min-height: 100vh;
     }
-    .wrap { max-width: 1320px; margin: 0 auto; }
+    .wrap { max-width: 1400px; margin: 0 auto; }
+
+    /* ── Top Command Bar ── */
     .topbar {
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
-      margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+      margin-bottom: 18px; padding: 14px 18px;
+      background: var(--panel);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: var(--shadow-soft);
     }
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .pulse-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--emerald); animation: pulse 2s infinite; }
-    @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(16,185,129,0.7); } 70% { box-shadow: 0 0 0 10px rgba(16,185,129,0); } 100% { box-shadow: 0 0 0 0 rgba(16,185,129,0); } }
-    h1 { margin: 0; font-size: 1.35rem; }
-    .sub { color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
-    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-    .btn { background: var(--emerald); color: #052e16; border: none; padding: 8px 13px; border-radius: 9px; font-weight: 700; font-size: 0.8rem; cursor: pointer; }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .brand-orb {
+      position: relative; width: 42px; height: 42px; border-radius: 12px;
+      background: linear-gradient(135deg var(--in-oklab), #10b981, #0ea5e9);
+      display: grid; place-items: center; font-size: 1.3rem;
+      box-shadow: 0 0 24px rgba(16, 185, 129, 0.35);
+      flex-shrink: 0;
+    }
+    .pulse-dot {
+      position: absolute; top: -3px; right: -3px; width: 12px; height: 12px; border-radius: 50%;
+      background: var(--emerald-bright); border: 2px solid var(--bg);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      body:not(.motion-paused) .pulse-dot { animation: pulse 2.2s ease-out infinite; }
+      body:not(.motion-paused) .scan-sweep::after { animation: sweep 4.5s linear infinite; }
+      body:not(.motion-paused) .ticker-track { animation: tickerScroll 28s linear infinite; }
+      body:not(.motion-paused) .ticker-wrap:hover .ticker-track { animation-play-state: paused; }
+      body:not(.motion-paused) .reveal-card { animation: cardIn 0.45s cubic-bezier(0.22, 1, 0.36, 1) both; }
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.75); }
+      70% { box-shadow: 0 0 0 10px rgba(52, 211, 153, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+    }
+    @keyframes sweep {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(220%); }
+    }
+    @keyframes tickerScroll {
+      0% { transform: translateX(0); }
+      100% { transform: translateX(-50%); }
+    }
+    @keyframes cardIn {
+      from { opacity: 0; transform: translateY(10px) scale(0.985); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    h1 { margin: 0; font-size: 1.25rem; font-weight: 800; letter-spacing: -0.01em; }
+    .sub { color: var(--muted); font-size: 0.8rem; margin-top: 2px; }
+    .actions { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+    .btn {
+      background: linear-gradient(135deg var(--in-oklab), #10b981, #059669);
+      color: #022c22; border: none; padding: 8px 13px; border-radius: 10px;
+      font-weight: 700; font-size: 0.78rem; cursor: pointer;
+      transition: transform 0.16s ease, opacity 0.16s ease, border-color 0.16s ease;
+    }
+    .btn:hover { opacity: 0.92; transform: translateY(-1px); }
+    .btn:active { transform: translateY(0) scale(0.98); }
     .btn-ghost { background: var(--card); color: var(--text); border: 1px solid var(--border); }
-    .btn-warn { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45); }
-    .hero { display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; margin-bottom: 14px; }
-    @media (max-width: 900px) { .hero { grid-template-columns: 1fr; } }
-    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 15px 18px; }
+    .btn-ghost:hover { border-color: var(--border-hi); }
+    .btn-warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
+
+    /* ── Live Commodity Ticker Ribbon ── */
+    .ticker-wrap {
+      overflow: hidden; border-radius: 12px; margin-bottom: 16px;
+      background: rgba(11, 18, 32, 0.78); border: 1px solid var(--border);
+      padding: 8px 14px; display: flex; align-items: center; gap: 12px;
+      mask-image: linear-gradient(to right, transparent, black 3%, black 97%, transparent);
+    }
+    .ticker-label {
+      font-size: 0.7rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--emerald-bright); white-space: nowrap; z-index: 2;
+    }
+    .ticker-viewport { overflow: hidden; flex: 1; }
+    .ticker-track { display: flex; gap: 18px; width: max-content; }
+    .tick-item {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem;
+      background: rgba(30, 41, 59, 0.65); padding: 4px 10px; border-radius: 999px;
+      border: 1px solid rgba(148, 163, 184, 0.14); white-space: nowrap;
+    }
+    .tick-item strong { color: #f8fafc; }
+    .tick-price { color: var(--emerald-bright); font-weight: 700; }
+
+    /* ── Hero Posture + Radial Ring + Latency ── */
+    .hero { display: grid; grid-template-columns: 1.65fr 1fr; gap: 14px; margin-bottom: 16px; }
+    @media (max-width: 960px) { .hero { grid-template-columns: 1fr; } }
+    .panel {
+      position: relative; overflow: hidden;
+      background: var(--panel); backdrop-filter: blur(14px);
+      border: 1px solid var(--border); border-radius: 16px; padding: 16px 18px;
+      box-shadow: var(--shadow-soft);
+    }
+    .scan-sweep::after {
+      content: ""; position: absolute; inset: 0; width: 45%;
+      background: linear-gradient(90deg, transparent, rgba(16, 185, 129, 0.05), transparent);
+      pointer-events: none;
+    }
+    .hero-top { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+    .ring-gauge {
+      --p: 100%;
+      width: 82px; height: 82px; border-radius: 50%; flex-shrink: 0;
+      background: conic-gradient(var(--emerald) var(--p), rgba(30, 41, 59, 0.9) 0%);
+      display: grid; place-items: center; position: relative;
+      box-shadow: 0 0 24px rgba(16, 185, 129, 0.18);
+    }
+    .ring-inner {
+      width: 64px; height: 64px; border-radius: 50%; background: var(--panel-solid);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 0.95rem; line-height: 1.05;
+    }
+    .ring-inner span { font-size: 0.62rem; color: var(--muted); font-weight: 600; text-transform: uppercase; }
     .status-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
-    .pill { padding: 5px 13px; border-radius: 999px; font-weight: 800; font-size: 0.76rem; }
-    .OPERATIONAL { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.45); }
-    .WARNING, .DEGRADED { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45); }
-    .DOWN, .STARTING { background: rgba(239,68,68,0.16); color: #f87171; border: 1px solid rgba(239,68,68,0.45); }
-    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 12px; }
-    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
-    .kpi .label { color: var(--muted); font-size: 0.69rem; text-transform: uppercase; letter-spacing: 0.05em; }
-    .kpi .val { font-size: 1.15rem; font-weight: 800; margin-top: 4px; }
+    .pill { padding: 5px 13px; border-radius: 999px; font-weight: 800; font-size: 0.74rem; letter-spacing: 0.04em; }
+    .OPERATIONAL { background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .WARNING, .DEGRADED { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .DOWN, .STARTING { background: rgba(239, 68, 68, 0.16); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.45); }
+
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 9px; margin-top: 14px; }
+    .kpi {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px;
+      transition: transform 0.2s ease, border-color 0.2s ease;
+    }
+    .kpi:hover { transform: translateY(-2px); border-color: var(--border-hi); }
+    .kpi .label { color: var(--muted); font-size: 0.67rem; text-transform: uppercase; letter-spacing: 0.06em; }
+    .kpi .val { font-size: 1.12rem; font-weight: 800; margin-top: 4px; }
     .uptime-bar { display: flex; gap: 3px; height: 22px; align-items: stretch; margin-top: 10px; }
-    .ubar-seg { flex: 1; border-radius: 3px; min-width: 3px; cursor: pointer; opacity: 0.9; }
-    .ubar-seg:hover { opacity: 1; transform: scaleY(1.12); }
-    svg.spark { width: 100%; height: 84px; margin-top: 8px; overflow: visible; }
-    .section-title { font-size: 0.84rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 16px 0 9px 0; display: flex; justify-content: space-between; align-items: center; }
+    .ubar-seg { flex: 1; border-radius: 3px; min-width: 3px; cursor: pointer; opacity: 0.88; transition: transform 0.15s ease, opacity 0.15s ease; }
+    .ubar-seg:hover { opacity: 1; transform: scaleY(1.16); }
+    svg.spark { width: 100%; height: 96px; margin-top: 8px; overflow: visible; }
+
+    /* ── Section Analytics Command Deck ── */
+    .section-title {
+      font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted);
+      margin: 20px 0 10px 0; display: flex; justify-content: space-between; align-items: center; font-weight: 700;
+    }
+    .analytics-deck {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin-bottom: 16px;
+    }
+    .acard {
+      background: linear-gradient(160deg var(--in-oklab), rgba(17, 27, 48, 0.92), rgba(10, 16, 30, 0.95));
+      border: 1px solid var(--border); border-radius: 15px; padding: 14px 16px;
+      box-shadow: var(--shadow-soft);
+      transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    .acard:hover { transform: translateY(-2px); border-color: var(--border-hi); box-shadow: var(--shadow-glow); }
+    .acard-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .acard-title { font-weight: 800; font-size: 0.92rem; display: flex; align-items: center; gap: 7px; }
+    .acard-tag { font-size: 0.68rem; padding: 3px 8px; border-radius: 999px; background: rgba(56, 189, 248, 0.12); color: var(--blue); font-weight: 700; }
+    .astats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    .astat { background: rgba(6, 10, 20, 0.55); border: 1px solid rgba(148, 163, 184, 0.1); border-radius: 10px; padding: 8px 10px; }
+    .astat .k { font-size: 0.66rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .astat .v { font-size: 1.05rem; font-weight: 800; margin-top: 2px; color: #f8fafc; }
+    .dist-row { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; }
+    .dist-item { display: flex; align-items: center; gap: 8px; font-size: 0.74rem; }
+    .dist-name { width: 88px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+    .dist-track { flex: 1; height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+    .dist-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg var(--in-oklab), #10b981, #38bdf8); transition: width 0.5s ease; }
+    .sec-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+    .sec-chip { font-size: 0.69rem; padding: 3px 8px; border-radius: 6px; font-weight: 700; }
+    .sec-ok { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }
+    .sec-miss { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+
+    /* ── Subsystem Health Matrix ── */
     .matrix { display: grid; grid-template-columns: repeat(auto-fit, minmax(248px, 1fr)); gap: 11px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; position: relative; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 13px; padding: 12px 14px;
+      display: flex; flex-direction: column; gap: 6px; position: relative;
+      transition: transform 0.2s ease, border-color 0.2s ease;
+    }
+    .card:hover { transform: translateY(-2px); border-color: var(--border-hi); }
     .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-    .cat { font-size: 0.68rem; font-weight: 700; text-transform: uppercase; color: var(--blue); }
-    .card h3 { margin: 2px 0 0 0; font-size: 0.92rem; }
-    .badge-ok { color: #34d399; font-size: 0.74rem; font-weight: 800; }
-    .badge-warn { color: #fbbf24; font-size: 0.74rem; font-weight: 800; }
-    .badge-err { color: #f87171; font-size: 0.74rem; font-weight: 800; }
-    .detail { color: var(--muted); font-size: 0.79rem; }
+    .cat { font-size: 0.67rem; font-weight: 700; text-transform: uppercase; color: var(--blue); letter-spacing: 0.05em; }
+    .card h3 { margin: 2px 0 0 0; font-size: 0.9rem; }
+    .badge-ok { color: #34d399; font-size: 0.72rem; font-weight: 800; }
+    .badge-warn { color: #fbbf24; font-size: 0.72rem; font-weight: 800; }
+    .badge-err { color: #f87171; font-size: 0.72rem; font-weight: 800; }
+    .detail { color: var(--muted); font-size: 0.78rem; }
     .bar-bg { height: 5px; background: #1e293b; border-radius: 999px; overflow: hidden; }
-    .bar-fill { height: 100%; border-radius: 999px; }
+    .bar-fill { height: 100%; border-radius: 999px; transition: width 0.45s ease; }
+
+    /* ── Activity & Incidents Split ── */
     .split { display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; margin-top: 16px; }
     @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
-    .feed { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; }
-    .evt { background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--blue); border-radius: 8px; padding: 8px 11px; font-size: 0.8rem; }
+    .feed { max-height: 310px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; }
+    .evt { background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--blue); border-radius: 9px; padding: 8px 11px; font-size: 0.79rem; }
     .evt.ERROR { border-left-color: var(--red); }
     .evt.WARN { border-left-color: var(--amber); }
     .evt.RECOVERY { border-left-color: var(--emerald); }
     .evt.ALERT { border-left-color: #c084fc; }
-    .evt-head { display: flex; justify-content: space-between; color: var(--muted); font-size: 0.72rem; margin-bottom: 2px; }
+    .evt-head { display: flex; justify-content: space-between; color: var(--muted); font-size: 0.71rem; margin-bottom: 2px; }
     .chip { background: var(--card); color: var(--muted); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; font-size: 0.72rem; cursor: pointer; font-weight: 600; }
     .chip.active { background: var(--blue); color: #082f49; border-color: var(--blue); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.79rem; }
     th, td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; }
-    th { color: var(--muted); font-size: 0.71rem; text-transform: uppercase; }
-    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.74); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 999; }
-    .modal-bg.open { display: flex; }
-    .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; max-width: 520px; width: 100%; padding: 20px; }
-    .field { margin-bottom: 11px; }
-    .field label { display: block; font-size: 0.76rem; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
-    .field input, .field select { width: 100%; background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 8px; font-size: 0.84rem; }
+    th { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; }
     .del-btn { background: transparent; border: none; color: var(--muted); cursor: pointer; font-size: 0.75rem; padding: 2px 5px; }
     .del-btn:hover { color: var(--red); }
+
+    /* ── Native Accessible <dialog> Modals ── */
+    dialog.noc-dialog {
+      background: var(--panel-solid); color: var(--text);
+      border: 1px solid var(--border-hi); border-radius: 18px;
+      max-width: 540px; width: calc(100% - 28px); padding: 22px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7);
+      opacity: 0; transform: translateY(10px) scale(0.98);
+      transition: opacity 0.2s ease-out, transform 0.2s ease-out, display, overlay;
+      transition-behavior: allow-discrete;
+    }
+    dialog.noc-dialog[open] { opacity: 1; transform: translateY(0) scale(1); }
+    @starting-style {
+      dialog.noc-dialog[open] { opacity: 0; transform: translateY(10px) scale(0.98); }
+    }
+    dialog.noc-dialog:modal { overscroll-behavior: contain; }
+    dialog.noc-dialog::backdrop {
+      overflow: hidden; overscroll-behavior: contain;
+      background: rgba(2, 6, 15, 0.78); backdrop-filter: blur(8px);
+    }
+    .field { margin-bottom: 11px; }
+    .field label { display: block; font-size: 0.76rem; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+    .field input, .field select { width: 100%; background: rgba(16, 26, 46, 0.9); border: 1px solid var(--border); color: var(--text); padding: 9px 11px; border-radius: 9px; font-size: 0.84rem; }
+
     @media print {
       body { background: #fff; color: #000; }
-      .actions, .btn, .chip, .del-btn { display: none !important; }
-      .panel, .card, .kpi { border-color: #cbd5e1; background: #fff; color: #000; }
+      .actions, .btn, .chip, .del-btn, .ticker-wrap { display: none !important; }
+      .panel, .card, .kpi, .acard { border-color: #cbd5e1; background: #fff; color: #000; }
     }
   </style>
 </head>
@@ -1095,33 +1397,49 @@ function renderDashboardHtml() {
   <div class="wrap">
     <div class="topbar">
       <div class="brand">
-        <div class="pulse-dot" id="pulseDot"></div>
+        <div class="brand-orb" aria-hidden="true">🌱<div class="pulse-dot" id="pulseDot"></div></div>
         <div>
-          <h1>AgriShamba SRE NOC &amp; Phone Alert Center</h1>
-          <div class="sub">Target: <strong>${TARGET_BASE}</strong> (<span id="resolvedIp">DNS...</span>) • Live Stream Connected • <span id="countdown">Next scan in --s</span></div>
+          <h1>AgriShamba Command Deck &amp; SRE NOC</h1>
+          <div class="sub">Target: <strong>${TARGET_BASE}</strong> (<span id="resolvedIp">DNS...</span>) • SSE Live • <span id="countdown">Next scan in --s</span></div>
         </div>
       </div>
       <div class="actions">
-        <button class="btn btn-ghost" onclick="openAlertsModal()">📱 Phone Alerts</button>
-        <button class="btn btn-ghost" onclick="openCustomModal()">➕ Watch URL</button>
-        <button class="btn btn-ghost" onclick="openSettingsModal()">⚙ Settings</button>
-        <button class="btn btn-ghost" id="maintBtn" onclick="toggleMaintenance()">🛠 Maintenance: OFF</button>
-        <button class="btn btn-ghost" onclick="window.open('/api/export/csv')">📄 CSV</button>
-        <button class="btn btn-ghost" onclick="window.print()">🖨 Print SLA</button>
-        <button class="btn btn-ghost" onclick="window.location.href='/auth/change-password'">🔑 Password</button>
+        <button type="button" class="btn btn-ghost" id="motionBtn" onclick="toggleMotion()">⏸ Pause Motion</button>
+        <button type="button" class="btn btn-ghost" onclick="openAlertsModal()">📱 Phone Alerts</button>
+        <button type="button" class="btn btn-ghost" onclick="openCustomModal()">➕ Watch URL</button>
+        <button type="button" class="btn btn-ghost" onclick="openSettingsModal()">⚙ Settings</button>
+        <button type="button" class="btn btn-ghost" id="maintBtn" onclick="toggleMaintenance()">🛠 Maintenance: OFF</button>
+        <button type="button" class="btn btn-ghost" onclick="window.open('/api/export/csv')">📄 CSV</button>
+        <button type="button" class="btn btn-ghost" onclick="window.print()">🖨 Print SLA</button>
+        <button type="button" class="btn btn-ghost" onclick="window.location.href='/auth/change-password'">🔑 Password</button>
         <form method="POST" action="/api/auth/logout" style="display:inline" onsubmit="return confirm('Log out of AgriShamba NOC?')">
           <button type="submit" class="btn btn-ghost" style="color:#fca5a5;border-color:rgba(239,68,68,0.3)">🚪 Logout</button>
         </form>
-        <button class="btn" onclick="triggerCheck()">▶ Scan Now</button>
+        <button type="button" class="btn" onclick="triggerCheck()">▶ Scan Now</button>
+      </div>
+    </div>
+
+    <!-- Live Commodity Price Ticker Ribbon -->
+    <div class="ticker-wrap" aria-label="Live Commodity Market Prices">
+      <div class="ticker-label">📈 Live Market</div>
+      <div class="ticker-viewport">
+        <div class="ticker-track" id="commodityTicker">
+          <div class="tick-item"><span>Loading live Kenyan commodity prices...</span></div>
+        </div>
       </div>
     </div>
 
     <div class="hero">
-      <div class="panel">
-        <div class="status-row">
-          <div>
-            <div style="font-weight:700;font-size:1.02rem;">Global SRE Health &amp; 99.9% SLA Posture</div>
-            <div class="sub" id="lastChecked">Initializing telemetry...</div>
+      <div class="panel scan-sweep">
+        <div class="hero-top">
+          <div style="display:flex;align-items:center;gap:16px;">
+            <div class="ring-gauge" id="healthRing" aria-label="Overall health percentage">
+              <div class="ring-inner"><strong id="ringPct">--%</strong><span>Health</span></div>
+            </div>
+            <div>
+              <div style="font-weight:800;font-size:1.05rem;">Global SRE Health &amp; 99.9% SLA Posture</div>
+              <div class="sub" id="lastChecked">Initializing 12-point telemetry...</div>
+            </div>
           </div>
           <span id="statusPill" class="pill STARTING">STARTING</span>
         </div>
@@ -1139,16 +1457,23 @@ function renderDashboardHtml() {
 
       <div class="panel" style="display:flex;flex-direction:column;justify-content:space-between;">
         <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span style="font-weight:700;font-size:0.92rem;">Latency Trend &amp; Tail Risk</span>
+          <span style="font-weight:800;font-size:0.94rem;">Latency Trend &amp; Tail Risk</span>
           <span class="sub" id="dnsBadge">DNS: --ms</span>
         </div>
-        <svg class="spark" id="sparkSvg" viewBox="0 0 400 84" preserveAspectRatio="none"></svg>
-        <div class="sub" id="sparkMeta">Collecting samples...</div>
+        <svg class="spark" id="sparkSvg" viewBox="0 0 400 96" preserveAspectRatio="none"></svg>
+        <div class="sub" id="sparkMeta">Collecting latency samples...</div>
       </div>
     </div>
 
+    <!-- Live Per-Section Project Analytics Command Deck -->
     <div class="section-title">
-      <span>Subsystem &amp; Custom Endpoint Telemetry</span>
+      <span>📊 Live Project Section Analytics (How Every Module Is Working)</span>
+      <span id="analyticsSync" style="color:var(--emerald-bright);font-size:0.75rem;">Real-time Telemetry</span>
+    </div>
+    <div class="analytics-deck" id="analyticsDeck"></div>
+
+    <div class="section-title">
+      <span>🛰 Subsystem &amp; Custom Endpoint Telemetry</span>
       <span id="passSummary" style="color:var(--text);">-- / -- Healthy</span>
     </div>
     <div class="matrix" id="checksGrid"></div>
@@ -1158,9 +1483,9 @@ function renderDashboardHtml() {
         <div class="status-row" style="margin-bottom:9px;">
           <span style="font-weight:700;">Live Activity &amp; Phone Alert Audit Feed</span>
           <div style="display:flex;gap:6px;">
-            <button class="chip active" onclick="setFilter('ALL', this)">All</button>
-            <button class="chip" onclick="setFilter('ALERTS', this)">Errors &amp; Alerts</button>
-            <button class="chip" onclick="setFilter('RECOVERY', this)">Recoveries</button>
+            <button type="button" class="chip active" onclick="setFilter('ALL', this)">All</button>
+            <button type="button" class="chip" onclick="setFilter('ALERTS', this)">Errors &amp; Alerts</button>
+            <button type="button" class="chip" onclick="setFilter('RECOVERY', this)">Recoveries</button>
           </div>
         </div>
         <div class="feed" id="eventsFeed"></div>
@@ -1177,12 +1502,11 @@ function renderDashboardHtml() {
   </div>
 
   <!-- Phone Alert Modal -->
-  <div class="modal-bg" id="alertsModal">
-    <div class="modal">
-      <div class="status-row" style="margin-bottom:10px;">
-        <h2 style="margin:0;font-size:1.05rem;">📱 Alert Channels</h2>
-        <button class="btn btn-ghost" onclick="closeModal('alertsModal')">✕</button>
-      </div>
+  <dialog class="noc-dialog" id="alertsModal" closedby="any" aria-labelledby="alerts-title">
+    <div class="status-row" style="margin-bottom:12px;">
+      <h1 id="alerts-title" style="margin:0;font-size:1.05rem;">📱 Alert Channels</h1>
+      <form method="dialog"><button class="btn btn-ghost" aria-label="Close alert settings">✕</button></form>
+    </div>
 
       <details open style="margin-bottom:12px;">
         <summary style="cursor:pointer;font-weight:600;color:#34d399;padding:6px 0;">📲 WhatsApp (Free via CallMeBot)</summary>
@@ -1257,78 +1581,73 @@ function renderDashboardHtml() {
 
       <div id="alertSaveMsg" class="sub" style="margin-bottom:10px;color:#34d399;"></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
-        <button class="btn btn-ghost" onclick="sendTestAlert()">📲 Send Test Alert</button>
-        <button class="btn" onclick="saveAlerts()">💾 Save All</button>
+        <button type="button" class="btn btn-ghost" onclick="sendTestAlert()">📲 Send Test Alert</button>
+        <button type="button" class="btn" onclick="saveAlerts()">💾 Save All</button>
       </div>
-    </div>
-  </div>
+  </dialog>
 
   <!-- Custom Watchlist Modal -->
-  <div class="modal-bg" id="customModal">
-    <div class="modal">
-      <div class="status-row" style="margin-bottom:10px;">
-        <h2 style="margin:0;font-size:1.05rem;">➕ Add Custom URL to Monitor</h2>
-        <button class="btn btn-ghost" onclick="closeModal('customModal')">✕</button>
-      </div>
-      <div class="field">
-        <label>Service / Endpoint Name</label>
-        <input id="customName" placeholder="e.g. Render Dashboard or Payment Webhook" />
-      </div>
-      <div class="field">
-        <label>Full URL (https://...)</label>
-        <input id="customUrl" placeholder="https://agrilink-pyrv.onrender.com/api/listings" />
-      </div>
-      <div id="customMsg" class="sub" style="margin-bottom:10px;color:#34d399;"></div>
-      <div style="display:flex;gap:8px;justify-content:flex-end;">
-        <button class="btn" onclick="addCustomCheck()">Add &amp; Scan Now</button>
-      </div>
+  <dialog class="noc-dialog" id="customModal" closedby="any" aria-labelledby="custom-title">
+    <div class="status-row" style="margin-bottom:12px;">
+      <h1 id="custom-title" style="margin:0;font-size:1.05rem;">➕ Add Custom URL to Monitor</h1>
+      <form method="dialog"><button class="btn btn-ghost" aria-label="Close custom URL modal">✕</button></form>
     </div>
-  </div>
+    <div class="field">
+      <label for="customName">Service / Endpoint Name</label>
+      <input id="customName" placeholder="e.g. Render Dashboard or Payment Webhook" autofocus />
+    </div>
+    <div class="field">
+      <label for="customUrl">Full URL (https://...)</label>
+      <input id="customUrl" placeholder="https://agrilink-pyrv.onrender.com/api/listings" />
+    </div>
+    <div id="customMsg" class="sub" style="margin-bottom:10px;color:#34d399;"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button type="button" class="btn" onclick="addCustomCheck()">Add &amp; Scan Now</button>
+    </div>
+  </dialog>
 
   <!-- Monitor Settings Modal -->
-  <div class="modal-bg" id="settingsModal">
-    <div class="modal">
-      <div class="status-row" style="margin-bottom:10px;">
-        <h2 style="margin:0;font-size:1.05rem;">⚙ Monitor Thresholds &amp; Interval</h2>
-        <button class="btn btn-ghost" onclick="closeModal('settingsModal')">✕</button>
-      </div>
-      <div class="field">
-        <label>Scan Interval</label>
-        <select id="pollIntervalSel">
-          <option value="15000">Every 15 seconds</option>
-          <option value="30000">Every 30 seconds (Recommended)</option>
-          <option value="60000">Every 1 minute</option>
-          <option value="300000">Every 5 minutes</option>
-        </select>
-      </div>
-      <div class="field">
-        <label>Slow Latency Warning Threshold (ms)</label>
-        <input id="slowThresholdInput" type="number" min="500" step="250" />
-      </div>
-      <div id="settingsMsg" class="sub" style="margin-bottom:10px;color:#34d399;"></div>
-      <div style="display:flex;gap:8px;justify-content:flex-end;">
-        <button class="btn" onclick="saveSettings()">Apply Settings</button>
-      </div>
+  <dialog class="noc-dialog" id="settingsModal" closedby="any" aria-labelledby="settings-title">
+    <div class="status-row" style="margin-bottom:12px;">
+      <h1 id="settings-title" style="margin:0;font-size:1.05rem;">⚙ Monitor Thresholds &amp; Interval</h1>
+      <form method="dialog"><button class="btn btn-ghost" aria-label="Close monitor settings">✕</button></form>
     </div>
-  </div>
+    <div class="field">
+      <label for="pollIntervalSel">Scan Interval</label>
+      <select id="pollIntervalSel" autofocus>
+        <option value="15000">Every 15 seconds</option>
+        <option value="30000">Every 30 seconds (Recommended)</option>
+        <option value="60000">Every 1 minute</option>
+        <option value="300000">Every 5 minutes</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="slowThresholdInput">Slow Latency Warning Threshold (ms)</label>
+      <input id="slowThresholdInput" type="number" min="500" step="250" />
+    </div>
+    <div id="settingsMsg" class="sub" style="margin-bottom:10px;color:#34d399;"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button type="button" class="btn" onclick="saveSettings()">Apply Settings</button>
+    </div>
+  </dialog>
 
   <script>
     let currentFilter = 'ALL';
     let latestSnapshot = null;
     let secondsLeft = Math.round(${intervalMs} / 1000);
 
-    function closeModal(id) { document.getElementById(id).classList.remove('open'); }
-    function openCustomModal() { document.getElementById('customMsg').textContent = ''; document.getElementById('customModal').classList.add('open'); }
+    function closeModal(id) { document.getElementById(id).close(); }
+    function openCustomModal() { document.getElementById('customMsg').textContent = ''; document.getElementById('customModal').showModal(); }
     function openSettingsModal() {
       document.getElementById('settingsMsg').textContent = '';
       if (latestSnapshot) {
         document.getElementById('pollIntervalSel').value = String(latestSnapshot.intervalMs || 30000);
         document.getElementById('slowThresholdInput').value = String(latestSnapshot.slowThresholdMs || 3500);
       }
-      document.getElementById('settingsModal').classList.add('open');
+      document.getElementById('settingsModal').showModal();
     }
     function openAlertsModal() {
-      document.getElementById('alertsModal').classList.add('open');
+      document.getElementById('alertsModal').showModal();
       fetch('/api/alerts/config').then(r => r.json()).then(cfg => {
         document.getElementById('ntfyTopic').value = cfg.ntfyTopic || '';
         document.getElementById('tgToken').value = cfg.telegramBotToken || '';
@@ -1434,6 +1753,104 @@ function renderDashboardHtml() {
       \`).join('');
     }
 
+    function toggleMotion() {
+      const paused = document.body.classList.toggle('motion-paused');
+      document.getElementById('motionBtn').textContent = paused ? '▶ Resume Motion' : '⏸ Pause Motion';
+    }
+
+    // Light-dismiss fallback for browsers without <dialog closedby="any">
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      const outside = (e, dlg) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+        let pressedOutside = false;
+        dlg.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dlg); });
+        dlg.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e, dlg)) dlg.close(); });
+      }
+    }
+
+    function fmtKes(n) { return 'KES ' + Number(n || 0).toLocaleString(); }
+
+    function renderTicker(commodities) {
+      const track = document.getElementById('commodityTicker');
+      const items = (commodities && commodities.topItems) || [];
+      if (!items.length) return;
+      const html = items.map(c =>
+        '<div class="tick-item"><strong>' + c.name + '</strong><span class="tick-price">KES ' + Number(c.price || 0).toLocaleString() + '/' + (c.unit || 'kg') + '</span></div>'
+      ).join('');
+      track.innerHTML = html + html;
+    }
+
+    function renderAnalyticsDeck(data) {
+      const a = data.projectAnalytics || {};
+      const m = a.marketplace || {};
+      const d = a.demands || {};
+      const ch = a.chama || {};
+      const log = a.logistics || {};
+      const com = a.commodities || {};
+      const w = a.weather || {};
+      const agr = a.agronomy || {};
+      const fin = a.fintech || {};
+      const sec = data.securityAudit || {};
+      const ssl = data.sslInfo || {};
+
+      const maxCat = Math.max(1, ...(m.categories || []).map(c => c.count));
+      const catBars = (m.categories || []).length
+        ? m.categories.map(c => '<div class="dist-item"><span class="dist-name">' + c.name + '</span><div class="dist-track"><div class="dist-fill" style="width:' + Math.round((c.count / maxCat) * 100) + '%"></div></div><strong>' + c.count + '</strong></div>').join('')
+        : '<div class="sub">No categories yet</div>';
+
+      const rateEntries = Object.entries(fin.rates || {}).slice(0, 4);
+      const ratesHtml = rateEntries.length
+        ? rateEntries.map(([cur, val]) => '<div class="astat"><div class="k">1 ' + (fin.baseCurrency || 'KES') + ' → ' + cur + '</div><div class="v">' + Number(val).toFixed(4) + '</div></div>').join('')
+        : '<div class="astat"><div class="k">FX Feed</div><div class="v">Syncing...</div></div>';
+
+      const secChips = (sec.details || []).map(s => '<span class="sec-chip ' + (s.ok ? 'sec-ok' : 'sec-miss') + '">' + (s.ok ? '✓ ' : '✕ ') + s.label + '</span>').join('');
+
+      document.getElementById('analyticsDeck').innerHTML = \`
+        <div class="acard reveal-card">
+          <div class="acard-head"><div class="acard-title">🛒 Marketplace &amp; Inventory</div><span class="acard-tag">MongoDB Live</span></div>
+          <div class="astats">
+            <div class="astat"><div class="k">Active Listings</div><div class="v">\${m.activeListings || 0}</div></div>
+            <div class="astat"><div class="k">Inventory Value</div><div class="v">\${fmtKes(m.totalValueKes)}</div></div>
+            <div class="astat"><div class="k">Avg Unit Price</div><div class="v">\${fmtKes(m.avgPriceKes)}</div></div>
+            <div class="astat"><div class="k">Categories</div><div class="v">\${(m.categories || []).length}</div></div>
+          </div>
+          <div class="dist-row">\${catBars}</div>
+        </div>
+
+        <div class="acard reveal-card">
+          <div class="acard-head"><div class="acard-title">📢 Demands, Bidding &amp; Chama</div><span class="acard-tag">B2B Trade</span></div>
+          <div class="astats">
+            <div class="astat"><div class="k">Open Demands</div><div class="v">\${d.openDemands || 0} <span class="sub">/ \${d.totalDemands || 0}</span></div></div>
+            <div class="astat"><div class="k">Total Bids</div><div class="v">\${d.totalBids || 0}</div></div>
+            <div class="astat"><div class="k">Chama Pools</div><div class="v">\${ch.activePools || 0}</div></div>
+            <div class="astat"><div class="k">Pool Raised</div><div class="v">\${fmtKes(ch.totalRaisedKes)}</div></div>
+          </div>
+          <div class="sub" style="margin-top:10px;">Chama Members: <strong>\${ch.totalMembers || 0}</strong> • Target: <strong>\${fmtKes(ch.totalTargetKes)}</strong></div>
+        </div>
+
+        <div class="acard reveal-card">
+          <div class="acard-head"><div class="acard-title">🚛 Logistics, Weather &amp; Agronomy</div><span class="acard-tag">Field Ops</span></div>
+          <div class="astats">
+            <div class="astat"><div class="k">Drivers Online</div><div class="v">\${log.driversOnline || 0}</div></div>
+            <div class="astat"><div class="k">Weather Regions</div><div class="v">\${w.regionsCount || 0}</div></div>
+            <div class="astat"><div class="k">Commodities</div><div class="v">\${com.count || 0}</div></div>
+            <div class="astat"><div class="k">Crop Benchmarks</div><div class="v">\${agr.benchmarksCount || 0}</div></div>
+          </div>
+          <div class="sub" style="margin-top:10px;">Feed: <strong>\${w.source || 'Kilimo AI'}</strong> • Updated: <strong>\${com.lastUpdatedEAT || 'Live'}</strong></div>
+        </div>
+
+        <div class="acard reveal-card">
+          <div class="acard-head"><div class="acard-title">💳 FinTech, M-Pesa &amp; Security</div><span class="acard-tag">\${(fin.mpesaMode || 'Daraja').toUpperCase()}</span></div>
+          <div class="astats">\${ratesHtml}</div>
+          <div class="sec-chips">\${secChips || '<span class="sub">Auditing headers...</span>'}</div>
+          <div class="sub" style="margin-top:8px;">SSL Issuer: <strong>\${ssl.issuer || 'TLS'}</strong> • Expires in <strong>\${ssl.daysRemaining ?? '--'}d</strong></div>
+        </div>
+      \`;
+    }
+
     function applyState(data) {
       latestSnapshot = data;
       const pill = document.getElementById('statusPill');
@@ -1446,6 +1863,13 @@ function renderDashboardHtml() {
       document.getElementById('lastChecked').textContent = 'Last scan: ' + (data.lastCheckedAt ? new Date(data.lastCheckedAt).toLocaleString() : 'Pending...');
       document.getElementById('resolvedIp').textContent = data.resolvedIp || 'DNS...';
       document.getElementById('dnsBadge').textContent = 'DNS: ' + (data.dnsLatencyMs || 0) + 'ms';
+
+      const results = data.latestResults || [];
+      const healthyCount = results.filter(r => r.healthy).length;
+      const healthPct = results.length ? Math.round((healthyCount / results.length) * 100) : 100;
+      const ringEl = document.getElementById('healthRing');
+      ringEl.style.setProperty('--p', healthPct + '%');
+      document.getElementById('ringPct').textContent = results.length ? (healthPct + '%') : '--%';
 
       document.getElementById('uptime').textContent = data.uptimePercent + '%';
       document.getElementById('apdex').textContent = (data.history && data.history.length > 1) ? data.apdexScore : '--';
@@ -1461,8 +1885,7 @@ function renderDashboardHtml() {
         return '<div class="ubar-seg" style="background:' + col + '" title="' + new Date(b.timestamp).toLocaleTimeString() + ' • ' + b.overallStatus + ' (' + b.avgLatencyMs + 'ms)"></div>';
       }).join('');
 
-      const results = data.latestResults || [];
-      document.getElementById('passSummary').textContent = results.filter(r => r.healthy).length + ' / ' + results.length + ' Healthy';
+      document.getElementById('passSummary').textContent = healthyCount + ' / ' + results.length + ' Healthy';
 
       document.getElementById('checksGrid').innerHTML = results.map(r => {
         const badgeClass = !r.healthy ? 'badge-err' : (r.warning ? 'badge-warn' : 'badge-ok');
@@ -1471,7 +1894,7 @@ function renderDashboardHtml() {
         const barColor = !r.healthy ? '#ef4444' : (r.warning ? '#f59e0b' : '#10b981');
         const delBtn = r.isCustom ? '<button class="del-btn" onclick="removeCustomCheck(\\'' + r.id + '\\')" title="Remove">✕</button>' : '';
         return \`
-          <div class="card">
+          <div class="card reveal-card">
             <div class="card-top">
               <div><div class="cat">\${r.category}</div><h3>\${r.name}</h3></div>
               <div style="display:flex;align-items:center;gap:4px;"><span class="\${badgeClass}">\${badgeText}</span>\${delBtn}</div>
@@ -1491,6 +1914,8 @@ function renderDashboardHtml() {
         </tr>
       \`).join('');
 
+      renderTicker(data.projectAnalytics?.commodities);
+      renderAnalyticsDeck(data);
       renderSparkline(data.history || []);
       renderEvents(data.events || []);
     }
