@@ -183,7 +183,14 @@ function MainApp({ onReplayIntro }) {
       const res  = await fetch(`${API_BASE}/notifications`, { 
         headers: { 'Authorization': `Bearer ${currentToken}` } 
       });
-      if (res.status === 401) return;
+      if (res.status === 401 || res.status === 403) {
+        if (notifPollRef.current) {
+          clearInterval(notifPollRef.current);
+          notifPollRef.current = null;
+        }
+        logout();
+        return;
+      }
       const data = await res.json();
       if (!data.success) return;
 
@@ -213,7 +220,7 @@ function MainApp({ onReplayIntro }) {
 
       prevUnreadCountRef.current = newCount;
     } catch {}
-  }, [token]);
+  }, [token, logout]);
 
   // Modals
   const [orderModalListing, setOrderModalListing] = useState(null);

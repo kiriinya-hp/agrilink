@@ -134,12 +134,16 @@ export function AuthProvider({ children }) {
           const res = await fetch('/api/auth/me', {
             headers: { Authorization: `Bearer ${token}` }
           });
-          const data = await res.json();
-          if (data.success && isMounted) {
-            setUser(data.user);
-            localStorage.setItem('AgriShamba_user', JSON.stringify(data.user));
-          } else if (isMounted) {
-            logout();
+          if (res.status === 401 || res.status === 403) {
+            if (isMounted) logout();
+          } else {
+            const data = await res.json();
+            if (data.success && isMounted) {
+              setUser(data.user);
+              localStorage.setItem('AgriShamba_user', JSON.stringify(data.user));
+            } else if (isMounted) {
+              logout();
+            }
           }
         } catch {
           // Keep offline cached user if server is restarting
@@ -162,37 +166,55 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     if (typeof window === 'undefined' || !auth) return;
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) return;
       const existingToken = localStorage.getItem('AgriShamba_token') || localStorage.getItem('agrilink_token');
-      if (fbUser && !existingToken) {
+      if (existingToken) {
         try {
-          console.log('[Auth] Detected signed-in Google user via onAuthStateChanged:', fbUser.email);
-          const savedRole = sessionStorage.getItem('AgriShamba_google_role') || 'FARMER';
-          const savedRef = sessionStorage.getItem('AgriShamba_google_ref') || null;
-
-          const res = await fetch('/api/auth/google-login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              email: fbUser.email,
-              name: fbUser.displayName,
-              phoneNumber: fbUser.phoneNumber || null,
-              role: savedRole,
-              referralCode: savedRef || undefined
-            })
+          const meRes = await fetch('/api/auth/me', {
+            headers: { Authorization: `Bearer ${existingToken}` }
           });
-          const data = await res.json();
-          if (data.success) {
-            setToken(data.token);
-            setUser(data.user);
-            localStorage.setItem('AgriShamba_token', data.token);
-            localStorage.setItem('AgriShamba_user', JSON.stringify(data.user));
-            sessionStorage.removeItem('AgriShamba_google_role');
-            sessionStorage.removeItem('AgriShamba_google_ref');
-            setLoading(false);
+          if (meRes.ok) {
+            const meData = await meRes.json();
+            if (meData.success) return; // Active session is still valid
           }
-        } catch (err) {
-          console.warn('[onAuthStateChanged] Google sync warning:', err);
+        } catch {
+          // Network/offline — avoid overwriting cached session
+          return;
         }
+        // Existing token is expired or invalid — clear it so Google sync can issue a fresh session
+        localStorage.removeItem('AgriShamba_token');
+        localStorage.removeItem('agrilink_token');
+        localStorage.removeItem('AgriShamba_user');
+      }
+
+      try {
+        console.log('[Auth] Detected signed-in Google user via onAuthStateChanged:', fbUser.email);
+        const savedRole = sessionStorage.getItem('AgriShamba_google_role') || 'FARMER';
+        const savedRef = sessionStorage.getItem('AgriShamba_google_ref') || null;
+
+        const res = await fetch('/api/auth/google-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: fbUser.email,
+            name: fbUser.displayName,
+            phoneNumber: fbUser.phoneNumber || null,
+            role: savedRole,
+            referralCode: savedRef || undefined
+          })
+        });
+        const data = await res.json();
+        if (data.success) {
+          setToken(data.token);
+          setUser(data.user);
+          localStorage.setItem('AgriShamba_token', data.token);
+          localStorage.setItem('AgriShamba_user', JSON.stringify(data.user));
+          sessionStorage.removeItem('AgriShamba_google_role');
+          sessionStorage.removeItem('AgriShamba_google_ref');
+          setLoading(false);
+        }
+      } catch (err) {
+        console.warn('[onAuthStateChanged] Google sync warning:', err);
       }
     });
 
