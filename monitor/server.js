@@ -1,0 +1,1198 @@
+import http from 'node:http';
+import https from 'node:https';
+import tls from 'node:tls';
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const TARGET_BASE = process.env.MONITOR_TARGET || 'https://agrilink-pyrv.onrender.com';
+const PORT = Number(process.env.MONITOR_PORT || 4500);
+let intervalMs = Number(process.env.MONITOR_INTERVAL_MS || 30_000);
+let slowThresholdMs = Number(process.env.MONITOR_SLOW_MS || 3500);
+const APDEX_TARGET_MS = Number(process.env.MONITOR_APDEX_MS || 1500);
+
+const HISTORY_FILE = path.join(__dirname, 'status-history.json');
+const ACTIVITY_LOG_FILE = path.join(__dirname, 'activity-log.jsonl');
+const ALERT_CONFIG_FILE = path.join(__dirname, 'alert-config.json');
+const CUSTOM_CHECKS_FILE = path.join(__dirname, 'custom-checks.json');
+
+const MAX_HISTORY = 240;
+const MAX_EVENTS = 250;
+
+const BUILTIN_CHECKS = [
+  {
+    id: 'health',
+    category: 'Core API',
+    name: 'Backend Health & Headers',
+    path: '/health',
+    expectJsonField: 'status',
+    auditHeaders: true
+  },
+  {
+    id: 'listings',
+    category: 'Database',
+    name: 'Marketplace & MongoDB',
+    path: '/api/listings',
+    expectJsonField: 'success'
+  },
+  {
+    id: 'transporters',
+    category: 'Logistics',
+    name: 'Fleet & Drivers API',
+    path: '/api/transporters/count',
+    expectJsonField: 'success'
+  },
+  {
+    id: 'prices',
+    category: 'Analytics',
+    name: 'Commodity Price Ticker',
+    path: '/api/market/commodity-prices',
+    expectJsonField: 'success'
+  },
+  {
+    id: 'weather',
+    category: 'AgriTech',
+    name: 'Kilimo Weather Advisory',
+    path: '/api/weather/advisory',
+    expectJsonField: 'success'
+  },
+  {
+    id: 'mpesa',
+    category: 'Payments',
+    name: 'M-Pesa Daraja Config',
+    path: '/api/payments/mpesa/config',
+    expectAnyJson: true
+  },
+  {
+    id: 'security_guard',
+    category: 'Security',
+    name: 'Auth Guard (401 Check)',
+    path: '/api/notifications',
+    expectStatus: 401
+  },
+  {
+    id: 'frontend',
+    category: 'Web App',
+    name: 'Frontend SPA & Bundle',
+    path: '/',
+    expectHtml: true
+  }
+];
+
+let customChecks = [];
+try {
+  if (fs.existsSync(CUSTOM_CHECKS_FILE)) {
+    const loaded = JSON.parse(fs.readFileSync(CUSTOM_CHECKS_FILE, 'utf8'));
+    if (Array.isArray(loaded)) customChecks = loaded;
+  }
+} catch {
+  customChecks = [];
+}
+
+function saveCustomChecks() {
+  try {
+    fs.writeFileSync(CUSTOM_CHECKS_FILE, JSON.stringify(customChecks, null, 2));
+  } catch {}
+}
+
+let alertConfig = {
+  enabled: true,
+  ntfyTopic: process.env.NTFY_TOPIC || '',
+  ntfyServer: process.env.NTFY_SERVER || 'https://ntfy.sh',
+  telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
+  telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
+  webhookUrl: process.env.ALERT_WEBHOOK_URL || '',
+  notifyOnWarning: false,
+  notifyOnRecovery: true,
+  cooldownMinutes: 5
+};
+
+try {
+  if (fs.existsSync(ALERT_CONFIG_FILE)) {
+    const loaded = JSON.parse(fs.readFileSync(ALERT_CONFIG_FILE, 'utf8'));
+    alertConfig = { ...alertConfig, ...loaded };
+  }
+} catch {}
+
+function saveAlertConfig() {
+  try {
+    fs.writeFileSync(ALERT_CONFIG_FILE, JSON.stringify(alertConfig, null, 2));
+  } catch {}
+}
+
+let state = {
+  target: TARGET_BASE,
+  startedAt: new Date().toISOString(),
+  lastCheckedAt: null,
+  intervalMs,
+  slowThresholdMs,
+  maintenanceMode: false,
+  overallStatus: 'STARTING',
+  uptimePercent: 100,
+  slaTargetPercent: 99.9,
+  errorBudgetRemainingPercent: 100,
+  apdexScore: 1.0,
+  p50LatencyMs: 0,
+  p95LatencyMs: 0,
+  p99LatencyMs: 0,
+  dnsLatencyMs: 0,
+  resolvedIp: null,
+  mttrMinutes: 0,
+  totalChecks: 0,
+  successfulChecks: 0,
+  sslInfo: null,
+  securityAudit: { grade: 'PENDING', score: 0, total: 5, details: [] },
+  lastAlertSentAt: null,
+  customChecksCount: customChecks.length,
+  latestResults: [],
+  history: [],
+  incidents: [],
+  events: []
+};
+
+try {
+  if (fs.existsSync(HISTORY_FILE)) {
+    const saved = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
+    if (Array.isArray(saved.history)) state.history = saved.history.slice(0, MAX_HISTORY);
+    if (Array.isArray(saved.incidents)) state.incidents = saved.incidents.slice(0, 80);
+    if (Array.isArray(saved.events)) state.events = saved.events.slice(0, MAX_EVENTS);
+    if (typeof saved.totalChecks === 'number') state.totalChecks = saved.totalChecks;
+    if (typeof saved.successfulChecks === 'number') state.successfulChecks = saved.successfulChecks;
+  }
+} catch {}
+
+// SSE Subscribers for instant real-time UI updates
+const sseClients = new Set();
+
+function broadcastState() {
+  const payload = `data: ${JSON.stringify(state)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function appendActivityEvent(level, source, message, meta = {}) {
+  const entry = {
+    id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: new Date().toISOString(),
+    level,
+    source,
+    message,
+    meta
+  };
+  state.events.unshift(entry);
+  if (state.events.length > MAX_EVENTS) state.events.length = MAX_EVENTS;
+
+  try {
+    fs.appendFileSync(ACTIVITY_LOG_FILE, JSON.stringify(entry) + '\n');
+  } catch {}
+}
+
+function saveHistory() {
+  try {
+    fs.writeFileSync(
+      HISTORY_FILE,
+      JSON.stringify({
+        totalChecks: state.totalChecks,
+        successfulChecks: state.successfulChecks,
+        history: state.history.slice(0, MAX_HISTORY),
+        incidents: state.incidents.slice(0, 80),
+        events: state.events.slice(0, MAX_EVENTS)
+      }, null, 2)
+    );
+  } catch {}
+}
+
+function postRequest(urlString, bodyBuffer, headers = {}) {
+  return new Promise((resolve) => {
+    try {
+      const parsed = new URL(urlString);
+      const client = parsed.protocol === 'https:' ? https : http;
+      const req = client.request(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+          path: parsed.pathname + parsed.search,
+          method: 'POST',
+          headers: { 'Content-Length': bodyBuffer.length, ...headers },
+          timeout: 10_000
+        },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => (data += c));
+          res.on('end', () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, statusCode: res.statusCode, body: data }));
+        }
+      );
+      req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'Request timeout' }); });
+      req.on('error', (err) => resolve({ ok: false, error: err.message }));
+      req.write(bodyBuffer);
+      req.end();
+    } catch (err) {
+      resolve({ ok: false, error: err.message });
+    }
+  });
+}
+
+async function dispatchPhoneAlerts({ title, message, priority = 'high', tags = 'rotating_light' }) {
+  const deliveries = [];
+
+  if (alertConfig.ntfyTopic && alertConfig.ntfyTopic.trim()) {
+    const cleanTopic = alertConfig.ntfyTopic.trim().replace(/^\/+/, '');
+    const base = (alertConfig.ntfyServer || 'https://ntfy.sh').replace(/\/+$/, '');
+    const ntfyUrl = `${base}/${encodeURIComponent(cleanTopic)}`;
+    const res = await postRequest(ntfyUrl, Buffer.from(message, 'utf8'), {
+      'Title': title,
+      'Priority': priority,
+      'Tags': tags,
+      'Click': TARGET_BASE,
+      'Content-Type': 'text/plain; charset=utf-8'
+    });
+    deliveries.push({ channel: 'ntfy.sh', ok: res.ok, detail: res.ok ? `Sent to ${cleanTopic}` : (res.error || `HTTP ${res.statusCode}`) });
+  }
+
+  if (alertConfig.telegramBotToken && alertConfig.telegramChatId) {
+    const tgUrl = `https://api.telegram.org/bot${alertConfig.telegramBotToken.trim()}/sendMessage`;
+    const payload = Buffer.from(JSON.stringify({
+      chat_id: alertConfig.telegramChatId.trim(),
+      text: `${title}\n\n${message}\n\nTarget: ${TARGET_BASE}`
+    }), 'utf8');
+    const res = await postRequest(tgUrl, payload, { 'Content-Type': 'application/json' });
+    deliveries.push({ channel: 'Telegram', ok: res.ok, detail: res.ok ? 'Delivered' : (res.error || `HTTP ${res.statusCode}`) });
+  }
+
+  if (alertConfig.webhookUrl && alertConfig.webhookUrl.trim()) {
+    const payload = Buffer.from(JSON.stringify({
+      content: `**${title}**\n${message}\nTarget: ${TARGET_BASE}`,
+      text: `*${title}*\n${message}\nTarget: ${TARGET_BASE}`,
+      title, message, target: TARGET_BASE, timestamp: new Date().toISOString()
+    }), 'utf8');
+    const res = await postRequest(alertConfig.webhookUrl.trim(), payload, { 'Content-Type': 'application/json' });
+    deliveries.push({ channel: 'Webhook', ok: res.ok, detail: res.ok ? 'Delivered' : (res.error || `HTTP ${res.statusCode}`) });
+  }
+
+  if (deliveries.length > 0) {
+    state.lastAlertSentAt = new Date().toISOString();
+    const summary = deliveries.map((d) => `${d.channel}: ${d.ok ? 'OK' : d.detail}`).join(' | ');
+    const anyOk = deliveries.some((d) => d.ok);
+    appendActivityEvent(anyOk ? 'ALERT' : 'ERROR', 'Phone Alert Dispatch', `${title} -> ${summary}`);
+  }
+
+  return deliveries;
+}
+
+async function checkDnsResolution(targetUrl) {
+  const start = Date.now();
+  try {
+    const parsed = new URL(targetUrl);
+    const res = await dns.lookup(parsed.hostname);
+    return { ok: true, ip: res.address, latencyMs: Date.now() - start };
+  } catch (err) {
+    return { ok: false, ip: null, latencyMs: Date.now() - start, error: err.message };
+  }
+}
+
+function checkTlsCertificate(targetUrl) {
+  return new Promise((resolve) => {
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.protocol !== 'https:') {
+        resolve({ valid: false, reason: 'Not HTTPS' });
+        return;
+      }
+      const socket = tls.connect(
+        { host: parsed.hostname, port: Number(parsed.port || 443), servername: parsed.hostname, timeout: 8000 },
+        () => {
+          const cert = socket.getPeerCertificate();
+          socket.end();
+          if (!cert || !cert.valid_to) {
+            resolve({ valid: false, reason: 'No certificate returned' });
+            return;
+          }
+          const expiresAt = new Date(cert.valid_to);
+          const daysRemaining = Math.floor((expiresAt.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
+          resolve({
+            valid: daysRemaining > 0,
+            issuer: cert.issuer?.O || cert.issuer?.CN || 'TLS Authority',
+            validTo: expiresAt.toISOString(),
+            daysRemaining
+          });
+        }
+      );
+      socket.on('error', (err) => resolve({ valid: false, reason: err.message }));
+      socket.on('timeout', () => { socket.destroy(); resolve({ valid: false, reason: 'TLS handshake timeout' }); });
+    } catch (err) {
+      resolve({ valid: false, reason: err.message });
+    }
+  });
+}
+
+function evaluateSecurityHeaders(headers) {
+  const checks = [
+    { key: 'strict-transport-security', label: 'HSTS', ok: Boolean(headers['strict-transport-security']) },
+    { key: 'x-content-type-options', label: 'NoSniff', ok: headers['x-content-type-options'] === 'nosniff' },
+    { key: 'x-frame-options', label: 'FrameGuard', ok: Boolean(headers['x-frame-options']) },
+    { key: 'cross-origin-opener-policy', label: 'COOP (OAuth)', ok: headers['cross-origin-opener-policy'] === 'same-origin-allow-popups' },
+    { key: 'content-security-policy', label: 'CSP', ok: Boolean(headers['content-security-policy']) }
+  ];
+  const score = checks.filter((c) => c.ok).length;
+  let grade = 'C';
+  if (score === 5) grade = 'A+';
+  else if (score === 4) grade = 'A';
+  else if (score === 3) grade = 'B';
+  else if (score <= 1) grade = 'D';
+  return { grade, score, total: checks.length, details: checks };
+}
+
+function computePercentile(sortedNums, p) {
+  if (sortedNums.length === 0) return 0;
+  const idx = Math.min(sortedNums.length - 1, Math.max(0, Math.ceil((p / 100) * sortedNums.length) - 1));
+  return sortedNums[idx];
+}
+
+function computeSreMetrics() {
+  const latencies = state.history.map((h) => h.avgLatencyMs).filter((n) => typeof n === 'number').sort((a, b) => a - b);
+  state.p50LatencyMs = computePercentile(latencies, 50);
+  state.p95LatencyMs = computePercentile(latencies, 95);
+  state.p99LatencyMs = computePercentile(latencies, 99);
+
+  if (state.history.length > 0) {
+    let satisfied = 0;
+    let tolerating = 0;
+    for (const h of state.history) {
+      if (h.overallStatus === 'DOWN' || h.passedCount < h.totalCount) continue;
+      if (h.avgLatencyMs <= APDEX_TARGET_MS) satisfied += 1;
+      else if (h.avgLatencyMs <= APDEX_TARGET_MS * 4) tolerating += 1;
+    }
+    state.apdexScore = Number(((satisfied + tolerating * 0.5) / state.history.length).toFixed(2));
+  }
+
+  if (state.totalChecks > 0) {
+    const failedRatio = (state.totalChecks - state.successfulChecks) / state.totalChecks;
+    const allowedRatio = (100 - state.slaTargetPercent) / 100;
+    const consumed = allowedRatio > 0 ? (failedRatio / allowedRatio) * 100 : 0;
+    state.errorBudgetRemainingPercent = Number(Math.max(0, 100 - consumed).toFixed(1));
+  }
+
+  const recoveryDurations = state.incidents
+    .filter((inc) => inc.to === 'OPERATIONAL' && typeof inc.durationMs === 'number')
+    .map((inc) => inc.durationMs);
+  if (recoveryDurations.length > 0) {
+    const avgMs = recoveryDurations.reduce((a, b) => a + b, 0) / recoveryDurations.length;
+    state.mttrMinutes = Number((avgMs / 60_000).toFixed(1));
+  }
+}
+
+function probeUrl(urlString, timeoutMs = 12_000) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const client = urlString.startsWith('https') ? https : http;
+    const req = client.get(urlString, { timeout: timeoutMs }, (res) => {
+      let body = '';
+      res.on('data', (chunk) => { if (body.length < 131_072) body += chunk; });
+      res.on('end', () => {
+        resolve({
+          ok: res.statusCode >= 200 && res.statusCode < 400,
+          statusCode: res.statusCode,
+          headers: res.headers,
+          latencyMs: Date.now() - start,
+          body
+        });
+      });
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, statusCode: 0, headers: {}, latencyMs: Date.now() - start, error: `Timeout after ${timeoutMs}ms` });
+    });
+    req.on('error', (err) => {
+      resolve({ ok: false, statusCode: 0, headers: {}, latencyMs: Date.now() - start, error: err.message });
+    });
+  });
+}
+
+let isChecking = false;
+let pollTimer = null;
+
+function resetPollTimer() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => runHealthCycle('SCHEDULED'), intervalMs);
+}
+
+async function runHealthCycle(trigger = 'SCHEDULED') {
+  if (isChecking) return;
+  isChecking = true;
+
+  try {
+    const timestamp = new Date().toISOString();
+    const results = [];
+
+    const dnsRes = await checkDnsResolution(TARGET_BASE);
+    state.dnsLatencyMs = dnsRes.latencyMs;
+    state.resolvedIp = dnsRes.ip;
+    if (!dnsRes.ok) appendActivityEvent('ERROR', 'DNS Lookup', `Failed to resolve host: ${dnsRes.error}`);
+
+    if (!state.sslInfo || state.totalChecks % 20 === 0) {
+      state.sslInfo = await checkTlsCertificate(TARGET_BASE);
+      if (state.sslInfo && !state.sslInfo.valid) {
+        appendActivityEvent('ERROR', 'SSL/TLS', `Certificate issue: ${state.sslInfo.reason}`);
+      } else if (state.sslInfo && state.sslInfo.daysRemaining < 14) {
+        appendActivityEvent('WARN', 'SSL/TLS', `Certificate expires in ${state.sslInfo.daysRemaining} days`);
+      }
+    }
+
+    const allChecks = [
+      ...BUILTIN_CHECKS,
+      ...customChecks.map((c) => ({ ...c, isCustom: true }))
+    ];
+    state.customChecksCount = customChecks.length;
+
+    for (const check of allChecks) {
+      const url = check.url ? check.url : `${TARGET_BASE}${check.path}`;
+      const res = await probeUrl(url);
+      let healthy = res.ok;
+      let warning = false;
+      let detail = res.error || `HTTP ${res.statusCode}`;
+
+      if (check.expectStatus) {
+        healthy = res.statusCode === check.expectStatus;
+        detail = healthy ? `HTTP ${res.statusCode} • Auth Guard Active` : `Expected ${check.expectStatus}, got ${res.statusCode || 'ERR'}`;
+      } else if (healthy && check.expectJsonField) {
+        try {
+          const parsed = JSON.parse(res.body);
+          if (!parsed[check.expectJsonField]) {
+            healthy = false;
+            detail = `Missing JSON field "${check.expectJsonField}"`;
+          } else if (check.id === 'listings' && Array.isArray(parsed.listings)) {
+            detail = `HTTP ${res.statusCode} • ${parsed.listings.length} active listings`;
+          } else if (check.id === 'transporters' && typeof parsed.count === 'number') {
+            detail = `HTTP ${res.statusCode} • ${parsed.count} drivers online`;
+          } else if (check.id === 'prices') {
+            const count = Array.isArray(parsed.prices) ? parsed.prices.length : (Array.isArray(parsed.data) ? parsed.data.length : 'OK');
+            detail = `HTTP ${res.statusCode} • ${count} commodities`;
+          } else if (check.id === 'weather') {
+            detail = `HTTP ${res.statusCode} • Weather feed active`;
+          } else if (check.id === 'health') {
+            state.securityAudit = evaluateSecurityHeaders(res.headers);
+            const coop = res.headers['cross-origin-opener-policy'] || 'none';
+            detail = `HTTP ${res.statusCode} • ${parsed.status} • Sec ${state.securityAudit.grade}`;
+            if (coop !== 'same-origin-allow-popups') {
+              warning = true;
+              appendActivityEvent('WARN', 'Security Headers', `COOP header is "${coop}" (expected same-origin-allow-popups)`);
+            }
+          }
+        } catch {
+          healthy = false;
+          detail = 'Invalid JSON response';
+        }
+      } else if (healthy && check.expectAnyJson) {
+        try {
+          const parsed = JSON.parse(res.body);
+          detail = `HTTP ${res.statusCode} • M-Pesa (${parsed.environment || parsed.mode || 'configured'})`;
+        } catch {
+          healthy = false;
+          detail = 'Invalid JSON response';
+        }
+      } else if (healthy && check.expectHtml) {
+        const hasHtml = res.body.includes('<html') || res.body.includes('<!doctype html') || res.body.includes('<!DOCTYPE html');
+        const bundleMatch = res.body.match(/\/assets\/index-[A-Za-z0-9_-]+\.js/);
+        if (!hasHtml) {
+          healthy = false;
+          detail = 'Unexpected HTML payload';
+        } else {
+          detail = bundleMatch ? `HTTP ${res.statusCode} • ${path.basename(bundleMatch[0])}` : `HTTP ${res.statusCode} • SPA Loaded`;
+        }
+      } else if (healthy && check.isCustom) {
+        detail = `HTTP ${res.statusCode} • Custom Watch OK`;
+      }
+
+      if (healthy && res.latencyMs > slowThresholdMs) {
+        warning = true;
+        appendActivityEvent('WARN', check.name, `High latency: ${res.latencyMs}ms (>${slowThresholdMs}ms)`);
+      }
+
+      if (!healthy) {
+        appendActivityEvent('ERROR', check.name, `Probe failed: ${detail}`, { statusCode: res.statusCode, latencyMs: res.latencyMs });
+      }
+
+      results.push({
+        id: check.id,
+        category: check.category || 'Custom',
+        name: check.name,
+        url,
+        isCustom: Boolean(check.isCustom),
+        healthy,
+        warning,
+        statusCode: res.statusCode,
+        latencyMs: res.latencyMs,
+        detail
+      });
+    }
+
+    const passedCount = results.filter((r) => r.healthy).length;
+    const warnCount = results.filter((r) => r.warning).length;
+    const previousStatus = state.overallStatus;
+
+    let overallStatus = 'OPERATIONAL';
+    if (passedCount === 0) overallStatus = 'DOWN';
+    else if (passedCount < results.length) overallStatus = 'DEGRADED';
+    else if (warnCount > 0) overallStatus = 'WARNING';
+
+    const avgLatencyMs = Math.round(results.reduce((sum, r) => sum + r.latencyMs, 0) / Math.max(1, results.length));
+
+    state.lastCheckedAt = timestamp;
+    state.overallStatus = overallStatus;
+    state.latestResults = results;
+    state.totalChecks += 1;
+    state.intervalMs = intervalMs;
+    state.slowThresholdMs = slowThresholdMs;
+    if (passedCount === results.length) state.successfulChecks += 1;
+    state.uptimePercent = Number(((state.successfulChecks / state.totalChecks) * 100).toFixed(2));
+
+    state.history.unshift({ timestamp, overallStatus, avgLatencyMs, passedCount, totalCount: results.length });
+    if (state.history.length > MAX_HISTORY) state.history.length = MAX_HISTORY;
+
+    if (previousStatus !== 'STARTING' && previousStatus !== overallStatus) {
+      const failedNames = results.filter((r) => !r.healthy).map((r) => `${r.name}: ${r.detail}`).join(' | ');
+      let durationMs = null;
+      if (overallStatus === 'OPERATIONAL' && state.incidents.length > 0) {
+        durationMs = Date.now() - new Date(state.incidents[0].timestamp).getTime();
+      }
+      state.incidents.unshift({
+        timestamp,
+        from: previousStatus,
+        to: overallStatus,
+        durationMs,
+        details: failedNames || 'All subsystems operational'
+      });
+      if (state.incidents.length > 80) state.incidents.length = 80;
+
+      const evtLevel = overallStatus === 'OPERATIONAL' ? 'RECOVERY' : 'ERROR';
+      appendActivityEvent(evtLevel, 'System State', `Transitioned ${previousStatus} -> ${overallStatus}`, { details: failedNames });
+
+      if (alertConfig.enabled && !state.maintenanceMode) {
+        const cooldownMs = (alertConfig.cooldownMinutes || 5) * 60_000;
+        const lastAlertMs = state.lastAlertSentAt ? new Date(state.lastAlertSentAt).getTime() : 0;
+        const isOutage = overallStatus === 'DOWN' || overallStatus === 'DEGRADED';
+        const isWarning = overallStatus === 'WARNING' && alertConfig.notifyOnWarning;
+        const isRecovery = overallStatus === 'OPERATIONAL' && alertConfig.notifyOnRecovery && (previousStatus === 'DOWN' || previousStatus === 'DEGRADED');
+
+        if (isRecovery) {
+          await dispatchPhoneAlerts({
+            title: 'AgriShamba RECOVERED',
+            message: `Your site is back OPERATIONAL (${passedCount}/${results.length} checks healthy, avg ${avgLatencyMs}ms).`,
+            priority: 'default',
+            tags: 'white_check_mark'
+          });
+        } else if ((isOutage || isWarning) && (Date.now() - lastAlertMs > cooldownMs || overallStatus === 'DOWN')) {
+          await dispatchPhoneAlerts({
+            title: `AgriShamba Alert: ${overallStatus}`,
+            message: `${passedCount}/${results.length} checks passed.\nIssues: ${failedNames || 'High latency warning'}`,
+            priority: overallStatus === 'DOWN' ? 'urgent' : 'high',
+            tags: 'rotating_light'
+          });
+        }
+      }
+    } else if (trigger === 'MANUAL') {
+      appendActivityEvent('INFO', 'Manual Audit', `Scan completed: ${overallStatus} (${passedCount}/${results.length} OK, avg ${avgLatencyMs}ms)`);
+    } else if (state.totalChecks === 1) {
+      appendActivityEvent('INFO', 'NOC Startup', `Initial ${results.length}-point SRE scan: ${overallStatus} (${passedCount}/${results.length} OK, avg ${avgLatencyMs}ms)`);
+    }
+
+    computeSreMetrics();
+    console.log(`[NOC] ${timestamp} | ${overallStatus} | ${passedCount}/${results.length} OK | Avg ${avgLatencyMs}ms | Apdex ${state.apdexScore}`);
+    saveHistory();
+    broadcastState();
+  } finally {
+    isChecking = false;
+  }
+}
+
+function generateCsvReport() {
+  const rows = [['Timestamp', 'Status', 'Passed', 'Total', 'AvgLatencyMs']];
+  for (const h of state.history) {
+    rows.push([h.timestamp, h.overallStatus, h.passedCount, h.totalCount, h.avgLatencyMs]);
+  }
+  return rows.map((r) => r.join(',')).join('\n');
+}
+
+function renderDashboardHtml() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgriShamba SRE NOC — Continuous Monitor &amp; Phone Alerts</title>
+  <style>
+    :root {
+      --bg: #060911; --panel: #0d1424; --card: #121c30; --border: #22304c;
+      --text: #f8fafc; --muted: #94a3b8; --emerald: #10b981; --amber: #f59e0b; --red: #ef4444; --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+      background: radial-gradient(circle at top right, #0b242c 0%, var(--bg) 52%);
+      color: var(--text); padding: 20px;
+    }
+    .wrap { max-width: 1320px; margin: 0 auto; }
+    .topbar {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+      margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .pulse-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--emerald); animation: pulse 2s infinite; }
+    @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(16,185,129,0.7); } 70% { box-shadow: 0 0 0 10px rgba(16,185,129,0); } 100% { box-shadow: 0 0 0 0 rgba(16,185,129,0); } }
+    h1 { margin: 0; font-size: 1.35rem; }
+    .sub { color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn { background: var(--emerald); color: #052e16; border: none; padding: 8px 13px; border-radius: 9px; font-weight: 700; font-size: 0.8rem; cursor: pointer; }
+    .btn-ghost { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+    .btn-warn { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45); }
+    .hero { display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; margin-bottom: 14px; }
+    @media (max-width: 900px) { .hero { grid-template-columns: 1fr; } }
+    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 15px 18px; }
+    .status-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+    .pill { padding: 5px 13px; border-radius: 999px; font-weight: 800; font-size: 0.76rem; }
+    .OPERATIONAL { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.45); }
+    .WARNING, .DEGRADED { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45); }
+    .DOWN, .STARTING { background: rgba(239,68,68,0.16); color: #f87171; border: 1px solid rgba(239,68,68,0.45); }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 12px; }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+    .kpi .label { color: var(--muted); font-size: 0.69rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi .val { font-size: 1.15rem; font-weight: 800; margin-top: 4px; }
+    .uptime-bar { display: flex; gap: 3px; height: 22px; align-items: stretch; margin-top: 10px; }
+    .ubar-seg { flex: 1; border-radius: 3px; min-width: 3px; cursor: pointer; opacity: 0.9; }
+    .ubar-seg:hover { opacity: 1; transform: scaleY(1.12); }
+    svg.spark { width: 100%; height: 84px; margin-top: 8px; overflow: visible; }
+    .section-title { font-size: 0.84rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 16px 0 9px 0; display: flex; justify-content: space-between; align-items: center; }
+    .matrix { display: grid; grid-template-columns: repeat(auto-fit, minmax(248px, 1fr)); gap: 11px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; position: relative; }
+    .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .cat { font-size: 0.68rem; font-weight: 700; text-transform: uppercase; color: var(--blue); }
+    .card h3 { margin: 2px 0 0 0; font-size: 0.92rem; }
+    .badge-ok { color: #34d399; font-size: 0.74rem; font-weight: 800; }
+    .badge-warn { color: #fbbf24; font-size: 0.74rem; font-weight: 800; }
+    .badge-err { color: #f87171; font-size: 0.74rem; font-weight: 800; }
+    .detail { color: var(--muted); font-size: 0.79rem; }
+    .bar-bg { height: 5px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 999px; }
+    .split { display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; margin-top: 16px; }
+    @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+    .feed { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; }
+    .evt { background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--blue); border-radius: 8px; padding: 8px 11px; font-size: 0.8rem; }
+    .evt.ERROR { border-left-color: var(--red); }
+    .evt.WARN { border-left-color: var(--amber); }
+    .evt.RECOVERY { border-left-color: var(--emerald); }
+    .evt.ALERT { border-left-color: #c084fc; }
+    .evt-head { display: flex; justify-content: space-between; color: var(--muted); font-size: 0.72rem; margin-bottom: 2px; }
+    .chip { background: var(--card); color: var(--muted); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; font-size: 0.72rem; cursor: pointer; font-weight: 600; }
+    .chip.active { background: var(--blue); color: #082f49; border-color: var(--blue); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    th, td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-size: 0.71rem; text-transform: uppercase; }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.74); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 999; }
+    .modal-bg.open { display: flex; }
+    .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; max-width: 520px; width: 100%; padding: 20px; }
+    .field { margin-bottom: 11px; }
+    .field label { display: block; font-size: 0.76rem; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+    .field input, .field select { width: 100%; background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 8px; font-size: 0.84rem; }
+    .del-btn { background: transparent; border: none; color: var(--muted); cursor: pointer; font-size: 0.75rem; padding: 2px 5px; }
+    .del-btn:hover { color: var(--red); }
+    @media print {
+      body { background: #fff; color: #000; }
+      .actions, .btn, .chip, .del-btn { display: none !important; }
+      .panel, .card, .kpi { border-color: #cbd5e1; background: #fff; color: #000; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <div class="pulse-dot" id="pulseDot"></div>
+        <div>
+          <h1>AgriShamba SRE NOC &amp; Phone Alert Center</h1>
+          <div class="sub">Target: <strong>${TARGET_BASE}</strong> (<span id="resolvedIp">DNS...</span>) • Live Stream Connected • <span id="countdown">Next scan in --s</span></div>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn btn-ghost" onclick="openAlertsModal()">📱 Phone Alerts</button>
+        <button class="btn btn-ghost" onclick="openCustomModal()">➕ Watch URL</button>
+        <button class="btn btn-ghost" onclick="openSettingsModal()">⚙ Settings</button>
+        <button class="btn btn-ghost" id="maintBtn" onclick="toggleMaintenance()">🛠 Maintenance: OFF</button>
+        <button class="btn btn-ghost" onclick="window.open('/api/export/csv')">📄 CSV</button>
+        <button class="btn btn-ghost" onclick="window.print()">🖨 Print SLA</button>
+        <button class="btn" onclick="triggerCheck()">▶ Scan Now</button>
+      </div>
+    </div>
+
+    <div class="hero">
+      <div class="panel">
+        <div class="status-row">
+          <div>
+            <div style="font-weight:700;font-size:1.02rem;">Global SRE Health &amp; 99.9% SLA Posture</div>
+            <div class="sub" id="lastChecked">Initializing telemetry...</div>
+          </div>
+          <span id="statusPill" class="pill STARTING">STARTING</span>
+        </div>
+        <div class="kpis">
+          <div class="kpi"><div class="label">Uptime</div><div class="val" id="uptime">--%</div></div>
+          <div class="kpi"><div class="label">Apdex Score</div><div class="val" id="apdex">--</div></div>
+          <div class="kpi"><div class="label">SLA Budget</div><div class="val" id="slaBudget">--%</div></div>
+          <div class="kpi"><div class="label">P50 / P95</div><div class="val" id="percentiles">--</div></div>
+          <div class="kpi"><div class="label">Security Grade</div><div class="val" id="secGrade">--</div></div>
+          <div class="kpi"><div class="label">SSL Cert</div><div class="val" id="sslDays">--</div></div>
+        </div>
+        <div class="sub" style="margin-top:12px;">Uptime Timeline (Last 60 Scans)</div>
+        <div class="uptime-bar" id="uptimeBar"></div>
+      </div>
+
+      <div class="panel" style="display:flex;flex-direction:column;justify-content:space-between;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span style="font-weight:700;font-size:0.92rem;">Latency Trend &amp; Tail Risk</span>
+          <span class="sub" id="dnsBadge">DNS: --ms</span>
+        </div>
+        <svg class="spark" id="sparkSvg" viewBox="0 0 400 84" preserveAspectRatio="none"></svg>
+        <div class="sub" id="sparkMeta">Collecting samples...</div>
+      </div>
+    </div>
+
+    <div class="section-title">
+      <span>Subsystem &amp; Custom Endpoint Telemetry</span>
+      <span id="passSummary" style="color:var(--text);">-- / -- Healthy</span>
+    </div>
+    <div class="matrix" id="checksGrid"></div>
+
+    <div class="split">
+      <div class="panel">
+        <div class="status-row" style="margin-bottom:9px;">
+          <span style="font-weight:700;">Live Activity &amp; Phone Alert Audit Feed</span>
+          <div style="display:flex;gap:6px;">
+            <button class="chip active" onclick="setFilter('ALL', this)">All</button>
+            <button class="chip" onclick="setFilter('ALERTS', this)">Errors &amp; Alerts</button>
+            <button class="chip" onclick="setFilter('RECOVERY', this)">Recoveries</button>
+          </div>
+        </div>
+        <div class="feed" id="eventsFeed"></div>
+      </div>
+
+      <div class="panel">
+        <div style="font-weight:700;margin-bottom:9px;">Incident Log &amp; Recent Scans (MTTR: <span id="mttrVal">0m</span>)</div>
+        <table>
+          <thead><tr><th>Time</th><th>State</th><th>Passed</th><th>Avg</th></tr></thead>
+          <tbody id="historyBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Phone Alert Modal -->
+  <div class="modal-bg" id="alertsModal">
+    <div class="modal">
+      <div class="status-row" style="margin-bottom:10px;">
+        <h2 style="margin:0;font-size:1.05rem;">📱 Phone Push Alert Settings</h2>
+        <button class="btn btn-ghost" onclick="closeModal('alertsModal')">✕</button>
+      </div>
+      <div class="field">
+        <label>1. ntfy.sh Topic (Free Instant Android/iOS Push)</label>
+        <input id="ntfyTopic" placeholder="e.g. agrishamba-alerts-2026" />
+      </div>
+      <div class="field">
+        <label>2. Telegram Bot Token (Optional)</label>
+        <input id="tgToken" placeholder="123456:ABC-DEF..." />
+      </div>
+      <div class="field">
+        <label>Telegram Chat ID (Optional)</label>
+        <input id="tgChatId" placeholder="e.g. 987654321" />
+      </div>
+      <div class="field">
+        <label>3. Discord / Slack / Custom Webhook URL (Optional)</label>
+        <input id="webhookUrl" placeholder="https://discord.com/api/webhooks/..." />
+      </div>
+      <div id="alertSaveMsg" class="sub" style="margin-bottom:10px;color:#34d399;"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn btn-ghost" onclick="sendTestAlert()">📲 Send Test Alert</button>
+        <button class="btn" onclick="saveAlerts()">💾 Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Watchlist Modal -->
+  <div class="modal-bg" id="customModal">
+    <div class="modal">
+      <div class="status-row" style="margin-bottom:10px;">
+        <h2 style="margin:0;font-size:1.05rem;">➕ Add Custom URL to Monitor</h2>
+        <button class="btn btn-ghost" onclick="closeModal('customModal')">✕</button>
+      </div>
+      <div class="field">
+        <label>Service / Endpoint Name</label>
+        <input id="customName" placeholder="e.g. Render Dashboard or Payment Webhook" />
+      </div>
+      <div class="field">
+        <label>Full URL (https://...)</label>
+        <input id="customUrl" placeholder="https://agrilink-pyrv.onrender.com/api/listings" />
+      </div>
+      <div id="customMsg" class="sub" style="margin-bottom:10px;color:#34d399;"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn" onclick="addCustomCheck()">Add &amp; Scan Now</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Monitor Settings Modal -->
+  <div class="modal-bg" id="settingsModal">
+    <div class="modal">
+      <div class="status-row" style="margin-bottom:10px;">
+        <h2 style="margin:0;font-size:1.05rem;">⚙ Monitor Thresholds &amp; Interval</h2>
+        <button class="btn btn-ghost" onclick="closeModal('settingsModal')">✕</button>
+      </div>
+      <div class="field">
+        <label>Scan Interval</label>
+        <select id="pollIntervalSel">
+          <option value="15000">Every 15 seconds</option>
+          <option value="30000">Every 30 seconds (Recommended)</option>
+          <option value="60000">Every 1 minute</option>
+          <option value="300000">Every 5 minutes</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Slow Latency Warning Threshold (ms)</label>
+        <input id="slowThresholdInput" type="number" min="500" step="250" />
+      </div>
+      <div id="settingsMsg" class="sub" style="margin-bottom:10px;color:#34d399;"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn" onclick="saveSettings()">Apply Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentFilter = 'ALL';
+    let latestSnapshot = null;
+    let secondsLeft = Math.round(${intervalMs} / 1000);
+
+    function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+    function openCustomModal() { document.getElementById('customMsg').textContent = ''; document.getElementById('customModal').classList.add('open'); }
+    function openSettingsModal() {
+      document.getElementById('settingsMsg').textContent = '';
+      if (latestSnapshot) {
+        document.getElementById('pollIntervalSel').value = String(latestSnapshot.intervalMs || 30000);
+        document.getElementById('slowThresholdInput').value = String(latestSnapshot.slowThresholdMs || 3500);
+      }
+      document.getElementById('settingsModal').classList.add('open');
+    }
+    function openAlertsModal() {
+      document.getElementById('alertsModal').classList.add('open');
+      fetch('/api/alerts/config').then(r => r.json()).then(cfg => {
+        document.getElementById('ntfyTopic').value = cfg.ntfyTopic || '';
+        document.getElementById('tgToken').value = cfg.telegramBotToken || '';
+        document.getElementById('tgChatId').value = cfg.telegramChatId || '';
+        document.getElementById('webhookUrl').value = cfg.webhookUrl || '';
+      });
+    }
+
+    async function saveAlerts() {
+      const body = {
+        ntfyTopic: document.getElementById('ntfyTopic').value,
+        telegramBotToken: document.getElementById('tgToken').value,
+        telegramChatId: document.getElementById('tgChatId').value,
+        webhookUrl: document.getElementById('webhookUrl').value
+      };
+      const res = await fetch('/api/alerts/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await res.json();
+      document.getElementById('alertSaveMsg').textContent = data.ok ? '✅ Settings saved!' : '❌ Failed';
+    }
+
+    async function sendTestAlert() {
+      await saveAlerts();
+      document.getElementById('alertSaveMsg').textContent = 'Sending test alert...';
+      const res = await fetch('/api/alerts/test', { method: 'POST' });
+      const data = await res.json();
+      document.getElementById('alertSaveMsg').textContent = (!data.deliveries || data.deliveries.length === 0)
+        ? '⚠️ Enter an ntfy topic, Telegram bot, or Webhook first.'
+        : data.deliveries.map(d => d.channel + ': ' + (d.ok ? '✅ Sent!' : '❌ ' + d.detail)).join(' | ');
+    }
+
+    async function addCustomCheck() {
+      const name = document.getElementById('customName').value.trim();
+      const url = document.getElementById('customUrl').value.trim();
+      if (!name || !url.startsWith('http')) {
+        document.getElementById('customMsg').textContent = '⚠️ Enter a valid name and https:// URL.';
+        return;
+      }
+      await fetch('/api/custom-checks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, url }) });
+      closeModal('customModal');
+      triggerCheck();
+    }
+
+    async function removeCustomCheck(id) {
+      await fetch('/api/custom-checks?id=' + encodeURIComponent(id), { method: 'DELETE' });
+      triggerCheck();
+    }
+
+    async function saveSettings() {
+      const intervalMs = Number(document.getElementById('pollIntervalSel').value);
+      const slowThresholdMs = Number(document.getElementById('slowThresholdInput').value);
+      await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ intervalMs, slowThresholdMs }) });
+      secondsLeft = Math.round(intervalMs / 1000);
+      closeModal('settingsModal');
+    }
+
+    async function toggleMaintenance() { await fetch('/api/maintenance', { method: 'POST' }); }
+
+    function setFilter(f, el) {
+      currentFilter = f;
+      document.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+      el.classList.add('active');
+      if (latestSnapshot) renderEvents(latestSnapshot.events || []);
+    }
+
+    function renderSparkline(history) {
+      const svg = document.getElementById('sparkSvg');
+      const samples = [...history].slice(0, 40).reverse();
+      if (samples.length < 2) { svg.innerHTML = ''; return; }
+      const maxLat = Math.max(500, ...samples.map(s => s.avgLatencyMs));
+      const pts = samples.map((s, i) => ((i / (samples.length - 1)) * 400).toFixed(1) + ',' + (78 - (s.avgLatencyMs / maxLat) * 68).toFixed(1)).join(' ');
+      svg.innerHTML = '<polyline fill="none" stroke="#10b981" stroke-width="2.5" stroke-linejoin="round" points="' + pts + '" />';
+      const minLat = Math.min(...samples.map(s => s.avgLatencyMs));
+      document.getElementById('sparkMeta').textContent = 'Last ' + samples.length + ' scans • Min: ' + minLat + 'ms • Peak: ' + maxLat + 'ms • P99: ' + (latestSnapshot?.p99LatencyMs || 0) + 'ms';
+    }
+
+    function renderEvents(events) {
+      const filtered = events.filter(e => {
+        if (currentFilter === 'ALERTS') return e.level === 'ERROR' || e.level === 'WARN' || e.level === 'ALERT';
+        if (currentFilter === 'RECOVERY') return e.level === 'RECOVERY';
+        return true;
+      });
+      const feed = document.getElementById('eventsFeed');
+      if (filtered.length === 0) { feed.innerHTML = '<div class="sub">No events match this filter.</div>'; return; }
+      feed.innerHTML = filtered.slice(0, 50).map(e => \`
+        <div class="evt \${e.level}">
+          <div class="evt-head"><strong>[\${e.level}] \${e.source}</strong><span>\${new Date(e.timestamp).toLocaleTimeString()}</span></div>
+          <div>\${e.message}</div>
+        </div>
+      \`).join('');
+    }
+
+    function applyState(data) {
+      latestSnapshot = data;
+      const pill = document.getElementById('statusPill');
+      pill.textContent = data.maintenanceMode ? 'MAINTENANCE' : data.overallStatus;
+      pill.className = 'pill ' + (data.maintenanceMode ? 'WARNING' : data.overallStatus);
+
+      document.getElementById('maintBtn').textContent = data.maintenanceMode ? '🛠 Maintenance: ON' : '🛠 Maintenance: OFF';
+      document.getElementById('maintBtn').className = data.maintenanceMode ? 'btn btn-warn' : 'btn btn-ghost';
+      document.getElementById('pulseDot').style.background = data.overallStatus === 'OPERATIONAL' ? '#10b981' : (data.overallStatus === 'DOWN' ? '#ef4444' : '#f59e0b');
+      document.getElementById('lastChecked').textContent = 'Last scan: ' + (data.lastCheckedAt ? new Date(data.lastCheckedAt).toLocaleString() : 'Pending...');
+      document.getElementById('resolvedIp').textContent = data.resolvedIp || 'DNS...';
+      document.getElementById('dnsBadge').textContent = 'DNS: ' + (data.dnsLatencyMs || 0) + 'ms';
+
+      document.getElementById('uptime').textContent = data.uptimePercent + '%';
+      document.getElementById('apdex').textContent = (data.history && data.history.length > 1) ? data.apdexScore : '--';
+      document.getElementById('slaBudget').textContent = (data.history && data.history.length > 1) ? (data.errorBudgetRemainingPercent + '%') : '--%';
+      document.getElementById('percentiles').textContent = (data.p50LatencyMs > 0) ? (data.p50LatencyMs + ' / ' + data.p95LatencyMs + 'ms') : '--';
+      document.getElementById('secGrade').textContent = data.securityAudit?.grade || '--';
+      document.getElementById('mttrVal').textContent = (data.mttrMinutes || 0) + 'm';
+      document.getElementById('sslDays').textContent = data.sslInfo?.daysRemaining ? data.sslInfo.daysRemaining + 'd' : 'OK';
+
+      const barSamples = [...(data.history || [])].slice(0, 60).reverse();
+      document.getElementById('uptimeBar').innerHTML = barSamples.map(b => {
+        const col = b.overallStatus === 'OPERATIONAL' ? '#10b981' : (b.overallStatus === 'DOWN' ? '#ef4444' : '#f59e0b');
+        return '<div class="ubar-seg" style="background:' + col + '" title="' + new Date(b.timestamp).toLocaleTimeString() + ' • ' + b.overallStatus + ' (' + b.avgLatencyMs + 'ms)"></div>';
+      }).join('');
+
+      const results = data.latestResults || [];
+      document.getElementById('passSummary').textContent = results.filter(r => r.healthy).length + ' / ' + results.length + ' Healthy';
+
+      document.getElementById('checksGrid').innerHTML = results.map(r => {
+        const badgeClass = !r.healthy ? 'badge-err' : (r.warning ? 'badge-warn' : 'badge-ok');
+        const badgeText = !r.healthy ? '● ERROR' : (r.warning ? '● SLOW/WARN' : '● HEALTHY');
+        const pct = Math.min(100, Math.max(8, Math.round((r.latencyMs / 4000) * 100)));
+        const barColor = !r.healthy ? '#ef4444' : (r.warning ? '#f59e0b' : '#10b981');
+        const delBtn = r.isCustom ? '<button class="del-btn" onclick="removeCustomCheck(\\'' + r.id + '\\')" title="Remove">✕</button>' : '';
+        return \`
+          <div class="card">
+            <div class="card-top">
+              <div><div class="cat">\${r.category}</div><h3>\${r.name}</h3></div>
+              <div style="display:flex;align-items:center;gap:4px;"><span class="\${badgeClass}">\${badgeText}</span>\${delBtn}</div>
+            </div>
+            <div class="detail">\${r.detail} • <strong>\${r.latencyMs}ms</strong></div>
+            <div class="bar-bg"><div class="bar-fill" style="width:\${pct}%;background:\${barColor};"></div></div>
+          </div>
+        \`;
+      }).join('');
+
+      document.getElementById('historyBody').innerHTML = (data.history || []).slice(0, 12).map(h => \`
+        <tr>
+          <td>\${new Date(h.timestamp).toLocaleTimeString()}</td>
+          <td><span class="\${h.overallStatus === 'OPERATIONAL' ? 'badge-ok' : 'badge-err'}">\${h.overallStatus}</span></td>
+          <td>\${h.passedCount}/\${h.totalCount}</td>
+          <td>\${h.avgLatencyMs}ms</td>
+        </tr>
+      \`).join('');
+
+      renderSparkline(data.history || []);
+      renderEvents(data.events || []);
+    }
+
+    async function triggerCheck() {
+      await fetch('/api/check-now', { method: 'POST' });
+      if (latestSnapshot) secondsLeft = Math.round((latestSnapshot.intervalMs || 30000) / 1000);
+    }
+
+    fetch('/api/status').then(r => r.json()).then(applyState);
+    const es = new EventSource('/api/stream');
+    es.onmessage = (evt) => { try { applyState(JSON.parse(evt.data)); } catch {} };
+
+    setInterval(() => {
+      const targetSec = Math.round(((latestSnapshot?.intervalMs) || 30000) / 1000);
+      secondsLeft = secondsLeft <= 1 ? targetSec : secondsLeft - 1;
+      document.getElementById('countdown').textContent = 'Next scan in ' + secondsLeft + 's';
+    }, 1000);
+  </script>
+</body>
+</html>`;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      try { resolve(JSON.parse(raw || '{}')); } catch { resolve({}); }
+    });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const reqUrl = new URL(req.url, `http://localhost:${PORT}`);
+
+  if (reqUrl.pathname === '/api/stream' && req.method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive'
+    });
+    res.write(`data: ${JSON.stringify(state)}\n\n`);
+    sseClients.add(res);
+    req.on('close', () => sseClients.delete(res));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/status' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(state));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/export/csv' && req.method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="agrishamba-sla-${new Date().toISOString().slice(0, 10)}.csv"`
+    });
+    res.end(generateCsvReport());
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/check-now' && req.method === 'POST') {
+    await runHealthCycle('MANUAL');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, state }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/maintenance' && req.method === 'POST') {
+    state.maintenanceMode = !state.maintenanceMode;
+    appendActivityEvent('INFO', 'Maintenance', `Maintenance mode ${state.maintenanceMode ? 'ENABLED' : 'DISABLED'}`);
+    broadcastState();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, maintenanceMode: state.maintenanceMode }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/settings' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    if (typeof body.intervalMs === 'number' && body.intervalMs >= 5000) {
+      intervalMs = body.intervalMs;
+      state.intervalMs = intervalMs;
+      resetPollTimer();
+    }
+    if (typeof body.slowThresholdMs === 'number' && body.slowThresholdMs >= 500) {
+      slowThresholdMs = body.slowThresholdMs;
+      state.slowThresholdMs = slowThresholdMs;
+    }
+    appendActivityEvent('INFO', 'Settings', `Updated scan interval to ${intervalMs / 1000}s, slow threshold ${slowThresholdMs}ms`);
+    broadcastState();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, intervalMs, slowThresholdMs }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/custom-checks' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    if (body.name && body.url) {
+      customChecks.push({ id: `custom_${Date.now()}`, category: 'Custom', name: String(body.name).slice(0, 50), url: String(body.url) });
+      saveCustomChecks();
+      appendActivityEvent('INFO', 'Custom Watch', `Added custom monitor: ${body.name}`);
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, customChecks }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/custom-checks' && req.method === 'DELETE') {
+    const id = reqUrl.searchParams.get('id');
+    customChecks = customChecks.filter((c) => c.id !== id);
+    saveCustomChecks();
+    appendActivityEvent('INFO', 'Custom Watch', `Removed custom monitor ${id}`);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, customChecks }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/alerts/config' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(alertConfig));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/alerts/config' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    alertConfig = { ...alertConfig, ...body };
+    saveAlertConfig();
+    appendActivityEvent('INFO', 'Phone Alerts', 'Updated phone alert configuration');
+    broadcastState();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, alertConfig }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/alerts/test' && req.method === 'POST') {
+    const deliveries = await dispatchPhoneAlerts({
+      title: 'AgriShamba Test Alert',
+      message: `Live test from AgriShamba SRE Monitor.\nStatus: ${state.overallStatus} (${state.uptimePercent}% uptime).`,
+      priority: 'high',
+      tags: 'bell'
+    });
+    broadcastState();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, deliveries }));
+    return;
+  }
+
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(renderDashboardHtml());
+});
+
+server.listen(PORT, () => {
+  console.log(`AgriShamba SRE NOC Monitor running at http://localhost:${PORT}`);
+  console.log(`Watching target: ${TARGET_BASE} every ${intervalMs / 1000}s`);
+  runHealthCycle('STARTUP');
+  resetPollTimer();
+});
