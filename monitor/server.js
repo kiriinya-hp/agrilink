@@ -5,6 +5,7 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,6 +20,274 @@ const HISTORY_FILE = path.join(__dirname, 'status-history.json');
 const ACTIVITY_LOG_FILE = path.join(__dirname, 'activity-log.jsonl');
 const ALERT_CONFIG_FILE = path.join(__dirname, 'alert-config.json');
 const CUSTOM_CHECKS_FILE = path.join(__dirname, 'custom-checks.json');
+const AUTH_CONFIG_FILE = path.join(__dirname, 'auth-config.json');
+
+// ══════════════════════════════════════════════════════════════════════════════
+// AUTH — Password protection + session management
+// ══════════════════════════════════════════════════════════════════════════════
+function sha256(str) { return crypto.createHash('sha256').update(str).digest('hex'); }
+
+let authConfig = { passwordHash: sha256('12345') };
+try {
+  if (fs.existsSync(AUTH_CONFIG_FILE)) {
+    const loaded = JSON.parse(fs.readFileSync(AUTH_CONFIG_FILE, 'utf8'));
+    if (loaded.passwordHash) authConfig = loaded;
+  } else {
+    fs.writeFileSync(AUTH_CONFIG_FILE, JSON.stringify(authConfig, null, 2));
+  }
+} catch {}
+
+function saveAuthConfig() {
+  try { fs.writeFileSync(AUTH_CONFIG_FILE, JSON.stringify(authConfig, null, 2)); } catch {}
+}
+
+// In-memory session store: token → expiresAt
+const sessions = new Map();
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+function createSession() {
+  const token = crypto.randomBytes(32).toString('hex');
+  sessions.set(token, Date.now() + SESSION_TTL_MS);
+  return token;
+}
+
+function isValidSession(token) {
+  if (!token || !sessions.has(token)) return false;
+  if (Date.now() > sessions.get(token)) { sessions.delete(token); return false; }
+  return true;
+}
+
+function getSessionToken(req) {
+  const cookie = req.headers.cookie || '';
+  const match = cookie.match(/(?:^|;\s*)noc_session=([a-f0-9]{64})/);
+  return match ? match[1] : null;
+}
+
+function isAuthenticated(req) {
+  return isValidSession(getSessionToken(req));
+}
+
+// ── Animated Login Page ───────────────────────────────────────────────────────
+function renderLoginHtml(error = '') {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+  <title>AgriShamba NOC — Secure Login</title>
+  <style>
+    *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+    :root{--green:#10b981;--green2:#059669;--dark:#030712;--card:#0f172a;--border:#1e293b;--text:#e2e8f0;--sub:#94a3b8}
+    body{background:var(--dark);color:var(--text);font-family:'Segoe UI',system-ui,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;overflow:hidden}
+
+    /* ── Particle canvas ── */
+    #canvas{position:fixed;inset:0;z-index:0;opacity:0.35}
+
+    /* ── Intro overlay ── */
+    #intro{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;background:var(--dark);transition:opacity 0.8s ease}
+    #intro.hidden{opacity:0;pointer-events:none}
+
+    .ring-wrap{position:relative;width:120px;height:120px;margin-bottom:28px}
+    .ring{position:absolute;inset:0;border-radius:50%;border:3px solid transparent}
+    .ring-1{border-top-color:var(--green);animation:spin 1.2s linear infinite}
+    .ring-2{border-right-color:#34d399;animation:spin 2s linear infinite reverse;inset:10px}
+    .ring-3{border-bottom-color:#6ee7b7;animation:spin 1.6s linear infinite;inset:20px}
+    .logo-center{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:2.4rem}
+
+    .brand-name{font-size:1.6rem;font-weight:800;letter-spacing:0.08em;background:linear-gradient(135deg,#10b981,#34d399,#6ee7b7);-webkit-background-clip:text;-webkit-text-fill-color:transparent;animation:fadeUp 0.6s ease 0.3s both}
+    .brand-sub{font-size:0.85rem;color:var(--sub);letter-spacing:0.2em;text-transform:uppercase;margin-top:6px;animation:fadeUp 0.6s ease 0.6s both}
+    .loading-bar{width:200px;height:3px;background:#1e293b;border-radius:2px;margin-top:28px;overflow:hidden;animation:fadeUp 0.4s ease 0.9s both}
+    .loading-fill{height:100%;background:linear-gradient(90deg,var(--green),#34d399);border-radius:2px;animation:fill 1.8s ease 1s forwards}
+
+    /* ── Login card ── */
+    #loginWrap{position:relative;z-index:5;width:100%;max-width:400px;padding:16px;animation:slideUp 0.7s cubic-bezier(.22,1,.36,1) both}
+    #loginWrap.hidden{display:none}
+
+    .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:36px 32px;box-shadow:0 0 60px rgba(16,185,129,0.08),0 25px 50px rgba(0,0,0,0.5)}
+    .card-logo{display:flex;align-items:center;gap:12px;margin-bottom:28px}
+    .card-icon{width:44px;height:44px;border-radius:12px;background:linear-gradient(135deg,var(--green),var(--green2));display:flex;align-items:center;justify-content:center;font-size:1.3rem;box-shadow:0 0 20px rgba(16,185,129,0.4)}
+    .card-title{font-size:1.1rem;font-weight:700}
+    .card-sub{font-size:0.78rem;color:var(--sub);margin-top:2px}
+
+    .field-label{font-size:0.8rem;color:var(--sub);font-weight:600;letter-spacing:0.05em;text-transform:uppercase;margin-bottom:8px;display:block}
+    .pw-wrap{position:relative}
+    .pw-input{width:100%;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:12px 44px 12px 14px;color:var(--text);font-size:1rem;outline:none;transition:border-color 0.2s,box-shadow 0.2s}
+    .pw-input:focus{border-color:var(--green);box-shadow:0 0 0 3px rgba(16,185,129,0.15)}
+    .eye-btn{position:absolute;right:12px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;color:var(--sub);font-size:1rem;padding:4px}
+
+    .login-btn{width:100%;margin-top:20px;padding:13px;background:linear-gradient(135deg,var(--green),var(--green2));border:none;border-radius:8px;color:#fff;font-size:1rem;font-weight:700;cursor:pointer;letter-spacing:0.03em;transition:opacity 0.2s,transform 0.1s;position:relative;overflow:hidden}
+    .login-btn:hover{opacity:0.9}
+    .login-btn:active{transform:scale(0.98)}
+    .login-btn .ripple{position:absolute;border-radius:50%;background:rgba(255,255,255,0.3);width:0;height:0;top:50%;left:50%;transform:translate(-50%,-50%);animation:ripple 0.6s linear}
+
+    .error-msg{background:#450a0a;border:1px solid #ef4444;border-radius:8px;padding:10px 14px;color:#fca5a5;font-size:0.85rem;margin-bottom:16px;display:flex;align-items:center;gap:8px}
+    .footer-txt{text-align:center;font-size:0.75rem;color:#475569;margin-top:20px}
+
+    /* ── Keyframes ── */
+    @keyframes spin{to{transform:rotate(360deg)}}
+    @keyframes fadeUp{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:translateY(0)}}
+    @keyframes slideUp{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:translateY(0)}}
+    @keyframes fill{from{width:0}to{width:100%}}
+    @keyframes ripple{to{width:400px;height:400px;opacity:0}}
+    @keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,0.4)}50%{box-shadow:0 0 0 12px rgba(16,185,129,0)}}
+  </style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+
+<!-- Intro Animation -->
+<div id="intro">
+  <div class="ring-wrap">
+    <div class="ring ring-1"></div>
+    <div class="ring ring-2"></div>
+    <div class="ring ring-3"></div>
+    <div class="logo-center">🌱</div>
+  </div>
+  <div class="brand-name">AgriShamba</div>
+  <div class="brand-sub">SRE Network Operations Centre</div>
+  <div class="loading-bar"><div class="loading-fill"></div></div>
+</div>
+
+<!-- Login Card -->
+<div id="loginWrap" class="hidden">
+  <div class="card">
+    <div class="card-logo">
+      <div class="card-icon" style="animation:pulse 2s infinite">🌱</div>
+      <div>
+        <div class="card-title">AgriShamba NOC</div>
+        <div class="card-sub">Secure Operations Dashboard</div>
+      </div>
+    </div>
+    ${error ? `<div class="error-msg"><span>⚠️</span>${error}</div>` : ''}
+    <form method="POST" action="/api/auth/login" id="loginForm">
+      <label class="field-label" for="pw">Access Password</label>
+      <div class="pw-wrap">
+        <input class="pw-input" id="pw" name="password" type="password" placeholder="Enter your password" autocomplete="current-password" autofocus required/>
+        <button type="button" class="eye-btn" id="eyeBtn" title="Show/hide password">👁</button>
+      </div>
+      <button type="submit" class="login-btn" id="loginBtn">
+        <span id="btnText">🔓 Access Dashboard</span>
+      </button>
+    </form>
+    <div class="footer-txt">🔒 Protected by AgriShamba SRE NOC v3</div>
+  </div>
+</div>
+
+<script>
+  // ── Particle canvas background ──────────────────────────────────────────────
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  let W, H, particles;
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+  }
+  function initParticles() {
+    particles = Array.from({ length: 60 }, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      r: Math.random() * 1.5 + 0.5,
+      vx: (Math.random() - 0.5) * 0.4, vy: (Math.random() - 0.5) * 0.4,
+      a: Math.random()
+    }));
+  }
+  function animateParticles() {
+    ctx.clearRect(0, 0, W, H);
+    for (const p of particles) {
+      p.x += p.vx; p.y += p.vy;
+      if (p.x < 0) p.x = W; if (p.x > W) p.x = 0;
+      if (p.y < 0) p.y = H; if (p.y > H) p.y = 0;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fillStyle = \`rgba(16,185,129,\${p.a * 0.6})\`;
+      ctx.fill();
+    }
+    for (let i = 0; i < particles.length; i++) {
+      for (let j = i + 1; j < particles.length; j++) {
+        const dx = particles[i].x - particles[j].x, dy = particles[i].y - particles[j].y;
+        const dist = Math.sqrt(dx*dx + dy*dy);
+        if (dist < 100) {
+          ctx.beginPath();
+          ctx.moveTo(particles[i].x, particles[i].y);
+          ctx.lineTo(particles[j].x, particles[j].y);
+          ctx.strokeStyle = \`rgba(16,185,129,\${0.08 * (1 - dist/100)})\`;
+          ctx.lineWidth = 0.5;
+          ctx.stroke();
+        }
+      }
+    }
+    requestAnimationFrame(animateParticles);
+  }
+  window.addEventListener('resize', () => { resize(); initParticles(); });
+  resize(); initParticles(); animateParticles();
+
+  // ── Intro → Login transition ────────────────────────────────────────────────
+  setTimeout(() => {
+    document.getElementById('intro').classList.add('hidden');
+    setTimeout(() => {
+      document.getElementById('intro').style.display = 'none';
+      document.getElementById('loginWrap').classList.remove('hidden');
+    }, 800);
+  }, 2800);
+
+  // ── Eye toggle ──────────────────────────────────────────────────────────────
+  document.getElementById('eyeBtn').addEventListener('click', () => {
+    const pw = document.getElementById('pw');
+    pw.type = pw.type === 'password' ? 'text' : 'password';
+  });
+
+  // ── Ripple on button ────────────────────────────────────────────────────────
+  document.getElementById('loginBtn').addEventListener('click', function(e) {
+    document.getElementById('btnText').textContent = '⏳ Verifying...';
+    const r = document.createElement('span');
+    r.className = 'ripple';
+    this.appendChild(r);
+    setTimeout(() => r.remove(), 700);
+  });
+</script>
+</body>
+</html>`;
+}
+
+// ── Change-password page (shown after login via /settings/password) ───────────
+function renderChangePasswordHtml(msg = '', isError = false) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+  <title>Change Password — AgriShamba NOC</title>
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{background:#030712;color:#e2e8f0;font-family:'Segoe UI',system-ui,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}
+    .card{background:#0f172a;border:1px solid #1e293b;border-radius:16px;padding:36px 32px;width:100%;max-width:400px;box-shadow:0 25px 50px rgba(0,0,0,0.5)}
+    .title{font-size:1.1rem;font-weight:700;margin-bottom:24px;display:flex;align-items:center;gap:10px}
+    .field{margin-bottom:16px}
+    label{font-size:0.8rem;color:#94a3b8;font-weight:600;letter-spacing:0.05em;text-transform:uppercase;display:block;margin-bottom:8px}
+    input{width:100%;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:11px 14px;color:#e2e8f0;font-size:0.95rem;outline:none;transition:border-color 0.2s}
+    input:focus{border-color:#10b981;box-shadow:0 0 0 3px rgba(16,185,129,0.15)}
+    .btn{width:100%;margin-top:8px;padding:12px;background:linear-gradient(135deg,#10b981,#059669);border:none;border-radius:8px;color:#fff;font-size:1rem;font-weight:700;cursor:pointer}
+    .back{display:block;text-align:center;margin-top:16px;color:#10b981;font-size:0.85rem;text-decoration:none}
+    .msg{padding:10px 14px;border-radius:8px;font-size:0.85rem;margin-bottom:16px}
+    .msg.ok{background:#052e16;border:1px solid #10b981;color:#34d399}
+    .msg.err{background:#450a0a;border:1px solid #ef4444;color:#fca5a5}
+  </style>
+</head>
+<body>
+<div class="card">
+  <div class="title">🔑 Change Dashboard Password</div>
+  ${msg ? `<div class="msg ${isError ? 'err' : 'ok'}">${msg}</div>` : ''}
+  <form method="POST" action="/auth/change-password">
+    <div class="field"><label>Current Password</label><input type="password" name="currentPassword" placeholder="Current password" required/></div>
+    <div class="field"><label>New Password</label><input type="password" name="newPassword" placeholder="New password (min 4 chars)" required/></div>
+    <div class="field"><label>Confirm New Password</label><input type="password" name="confirmPassword" placeholder="Repeat new password" required/></div>
+    <button type="submit" class="btn">🔐 Update Password</button>
+  </form>
+  <a href="/" class="back">← Back to Dashboard</a>
+</div>
+</body>
+</html>`;
+}
+
 
 const MAX_HISTORY = 240;
 const MAX_EVENTS = 250;
@@ -839,6 +1108,10 @@ function renderDashboardHtml() {
         <button class="btn btn-ghost" id="maintBtn" onclick="toggleMaintenance()">🛠 Maintenance: OFF</button>
         <button class="btn btn-ghost" onclick="window.open('/api/export/csv')">📄 CSV</button>
         <button class="btn btn-ghost" onclick="window.print()">🖨 Print SLA</button>
+        <button class="btn btn-ghost" onclick="window.location.href='/auth/change-password'">🔑 Password</button>
+        <form method="POST" action="/api/auth/logout" style="display:inline" onsubmit="return confirm('Log out of AgriShamba NOC?')">
+          <button type="submit" class="btn btn-ghost" style="color:#fca5a5;border-color:rgba(239,68,68,0.3)">🚪 Logout</button>
+        </form>
         <button class="btn" onclick="triggerCheck()">▶ Scan Now</button>
       </div>
     </div>
@@ -1253,6 +1526,111 @@ function readJsonBody(req) {
 
 const server = http.createServer(async (req, res) => {
   const reqUrl = new URL(req.url, `http://localhost:${PORT}`);
+
+  // ── Helper: parse URL-encoded form body ──────────────────────────────────
+  function readFormBody(r) {
+    return new Promise(resolve => {
+      let raw = '';
+      r.on('data', c => raw += c);
+      r.on('end', () => {
+        const params = {};
+        for (const pair of raw.split('&')) {
+          const [k, v] = pair.split('=').map(decodeURIComponent);
+          if (k) params[k] = v || '';
+        }
+        resolve(params);
+      });
+    });
+  }
+
+  // ── AUTH: Login POST ─────────────────────────────────────────────────────
+  if (reqUrl.pathname === '/api/auth/login' && req.method === 'POST') {
+    const form = await readFormBody(req);
+    const pw = (form.password || '').trim();
+    if (sha256(pw) === authConfig.passwordHash) {
+      const token = createSession();
+      res.writeHead(302, {
+        'Set-Cookie': `noc_session=${token}; HttpOnly; Path=/; Max-Age=${SESSION_TTL_MS / 1000}; SameSite=Strict`,
+        'Location': '/'
+      });
+      res.end();
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderLoginHtml('❌ Incorrect password. Please try again.'));
+    }
+    return;
+  }
+
+  // ── AUTH: Logout ─────────────────────────────────────────────────────────
+  if (reqUrl.pathname === '/api/auth/logout' && req.method === 'POST') {
+    const token = getSessionToken(req);
+    if (token) sessions.delete(token);
+    res.writeHead(302, {
+      'Set-Cookie': 'noc_session=; HttpOnly; Path=/; Max-Age=0',
+      'Location': '/'
+    });
+    res.end();
+    return;
+  }
+
+  // ── AUTH: Change password page (GET) ─────────────────────────────────────
+  if (reqUrl.pathname === '/auth/change-password' && req.method === 'GET') {
+    if (!isAuthenticated(req)) { res.writeHead(302, { Location: '/' }); res.end(); return; }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(renderChangePasswordHtml());
+    return;
+  }
+
+  // ── AUTH: Change password (POST) ─────────────────────────────────────────
+  if (reqUrl.pathname === '/auth/change-password' && req.method === 'POST') {
+    if (!isAuthenticated(req)) { res.writeHead(302, { Location: '/' }); res.end(); return; }
+    const form = await readFormBody(req);
+    const { currentPassword, newPassword, confirmPassword } = form;
+    if (sha256(currentPassword || '') !== authConfig.passwordHash) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderChangePasswordHtml('❌ Current password is incorrect.', true));
+      return;
+    }
+    if (!newPassword || newPassword.length < 4) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderChangePasswordHtml('❌ New password must be at least 4 characters.', true));
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderChangePasswordHtml('❌ Passwords do not match.', true));
+      return;
+    }
+    authConfig.passwordHash = sha256(newPassword);
+    saveAuthConfig();
+    // Invalidate all sessions — everyone must re-login with new password
+    sessions.clear();
+    appendActivityEvent('INFO', 'Auth', 'Dashboard password changed. All sessions invalidated.');
+    res.writeHead(302, {
+      'Set-Cookie': 'noc_session=; HttpOnly; Path=/; Max-Age=0',
+      'Location': '/'
+    });
+    res.end();
+    return;
+  }
+
+  // ── AUTH: Gate — block unauthenticated requests ───────────────────────────
+  if (!isAuthenticated(req)) {
+    // Allow JSON API calls to return 401 (for programmatic clients)
+    if (reqUrl.pathname.startsWith('/api/')) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized. Please log in at the dashboard.' }));
+      return;
+    }
+    // Show animated login page for browser requests
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(renderLoginHtml());
+    return;
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // ALL ROUTES BELOW ARE PROTECTED (authenticated only)
+  // ════════════════════════════════════════════════════════════════════════════
 
   if (reqUrl.pathname === '/api/stream' && req.method === 'GET') {
     res.writeHead(200, {
