@@ -1,0 +1,10 @@
+{
+  "name": "agrishamba-monitor",
+  "version": "1.0.0",
+  "description": "Lightweight continuous uptime and health monitoring dashboard for AgriShamba",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

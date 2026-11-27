@@ -10,7 +10,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const TARGET_BASE = process.env.MONITOR_TARGET || 'https://agrilink-pyrv.onrender.com';
-const PORT = Number(process.env.MONITOR_PORT || 4500);
+const PORT = Number(process.env.PORT || process.env.MONITOR_PORT || 4500);
 let intervalMs = Number(process.env.MONITOR_INTERVAL_MS || 30_000);
 let slowThresholdMs = Number(process.env.MONITOR_SLOW_MS || 3500);
 const APDEX_TARGET_MS = Number(process.env.MONITOR_APDEX_MS || 1500);

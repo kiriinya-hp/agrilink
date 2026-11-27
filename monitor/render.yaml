@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: agrishamba-monitor
+    runtime: node
+    rootDir: monitor
+    buildCommand: echo "No build step needed"
+    startCommand: node server.js
+    plan: free
+    envVars:
+      - key: MONITOR_TARGET
+        value: https://agrilink-pyrv.onrender.com
+      - key: MONITOR_INTERVAL_MS
+        value: "60000"
+      - key: MONITOR_SLOW_MS
+        value: "3500"
+      - key: MONITOR_APDEX_MS
+        value: "1500"
+    healthCheckPath: /api/status
