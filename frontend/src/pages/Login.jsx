@@ -4,7 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import AuthAnimatedBackground from '../components/AuthAnimatedBackground';
 import { signInWithGooglePopup } from '../firebase';
 
-export default function Login({ onNavigateRegister, onNavigateAdmin, onNavigateForgotPassword }) {
+export default function Login({ onNavigateLanding, onNavigateRegister, onNavigateAdmin, onNavigateForgotPassword }) {
   const { login, loginWithGoogle } = useAuth();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -232,6 +232,17 @@ export default function Login({ onNavigateRegister, onNavigateAdmin, onNavigateF
               Register Now
             </button>
           </div>
+          {onNavigateLanding && (
+            <div className="mt-4 pt-4 border-t border-slate-100 text-center">
+              <button
+                type="button"
+                onClick={onNavigateLanding}
+                className="text-xs font-semibold text-slate-500 hover:text-emerald-700 transition-colors"
+              >
+                ← Back to AgriShamba Overview
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -57,6 +57,7 @@ import {
 } from 'lucide-react';
 
 import { AuthProvider, useAuth } from './context/AuthContext';
+import PublicLanding from './pages/PublicLanding';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import AdminLogin from './pages/AdminLogin';
@@ -128,7 +129,7 @@ function MainApp({ onReplayIntro }) {
   // Admin login is accessible ONLY via secret URL: /?admin=1
   // It is not linked from anywhere in the regular user interface.
   const isAdminRoute = new URLSearchParams(window.location.search).get('admin') === '1';
-  const [authPage, setAuthPage] = useState(isAdminRoute ? 'admin-login' : 'login');
+  const [authPage, setAuthPage] = useState(isAdminRoute ? 'admin-login' : 'landing');
 
   // Navigation Tabs for active role
   const [activeTab, setActiveTab] = useState('marketplace'); // 'marketplace', 'farmer', 'logistics', 'orders', 'analytics', 'admin-users'
@@ -1043,6 +1044,15 @@ function MainApp({ onReplayIntro }) {
   // RENDER AUTH SCREENS IF NOT LOGGED IN
   // -------------------------------------------------------------
   if (!user) {
+    if (authPage === 'landing') {
+      return (
+        <PublicLanding
+          listings={listings}
+          onNavigateLogin={() => setAuthPage('login')}
+          onNavigateRegister={() => setAuthPage('register')}
+        />
+      );
+    }
     if (authPage === 'register') {
       return <Register onNavigateLogin={() => setAuthPage('login')} />;
     }
@@ -1054,6 +1064,7 @@ function MainApp({ onReplayIntro }) {
     }
     return (
       <Login 
+        onNavigateLanding={() => setAuthPage('landing')}
         onNavigateRegister={() => setAuthPage('register')} 
         onNavigateAdmin={() => setAuthPage('admin-login')} 
         onNavigateForgotPassword={() => setAuthPage('forgot-password')}
