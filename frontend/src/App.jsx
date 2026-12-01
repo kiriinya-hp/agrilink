@@ -58,6 +58,7 @@ import {
 
 import { AuthProvider, useAuth } from './context/AuthContext';
 import PublicLanding from './pages/PublicLanding';
+import PwaInstallBanner from './components/PwaInstallBanner';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import AdminLogin from './pages/AdminLogin';
@@ -1046,11 +1047,14 @@ function MainApp({ onReplayIntro }) {
   if (!user) {
     if (authPage === 'landing') {
       return (
-        <PublicLanding
-          listings={listings}
-          onNavigateLogin={() => setAuthPage('login')}
-          onNavigateRegister={() => setAuthPage('register')}
-        />
+        <>
+          <PublicLanding
+            listings={listings}
+            onNavigateLogin={() => setAuthPage('login')}
+            onNavigateRegister={() => setAuthPage('register')}
+          />
+          <PwaInstallBanner deferredPrompt={deferredPrompt} onInstall={handleInstallApp} />
+        </>
       );
     }
     if (authPage === 'register') {
@@ -3889,6 +3893,7 @@ function MainApp({ onReplayIntro }) {
         order={invoiceModalOrder}
       />
 
+      <PwaInstallBanner deferredPrompt={deferredPrompt} onInstall={handleInstallApp} />
     </div>
   );
 }

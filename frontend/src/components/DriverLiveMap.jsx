@@ -574,24 +574,24 @@ export default function DriverLiveMap({
       <div className="relative">
         <div 
           ref={mapContainerRef} 
-          className="w-full h-80 sm:h-96 bg-slate-100 z-10"
+          className="w-full h-72 sm:h-96 bg-slate-100 z-10"
         />
 
         {/* Real Transportation Details HUD Overlay */}
-        <div className="absolute top-3 left-3 z-20 flex flex-wrap gap-2 pointer-events-none max-w-[90%]">
+        <div className="absolute top-2.5 left-2.5 sm:top-3 sm:left-3 z-20 flex flex-wrap gap-1.5 sm:gap-2 pointer-events-none max-w-[92%]">
           
           {/* Real Highway Distance & Hours */}
-          <div className="bg-slate-900/90 backdrop-blur-md text-white px-3.5 py-2 rounded-2xl shadow-xl border border-slate-700/80 flex items-center gap-2.5 text-xs">
+          <div className="bg-slate-900/90 backdrop-blur-md text-white px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl sm:rounded-2xl shadow-xl border border-slate-700/80 flex items-center gap-2 text-xs">
             <Compass className="w-4 h-4 text-emerald-400 shrink-0" />
             <div>
               <span className="text-[10px] text-slate-400 uppercase font-mono block">Real Corridor Distance</span>
-              <span className="font-extrabold font-mono text-emerald-400 text-sm">{realDistanceKm} km</span>
+              <span className="font-extrabold font-mono text-emerald-400 text-xs sm:text-sm">{realDistanceKm} km</span>
               <span className="text-[10px] text-slate-400 ml-1">({estTransitHours} hrs drive)</span>
             </div>
           </div>
 
           {/* Real Guaranteed Escrow Freight Payout */}
-          <div className="bg-slate-900/90 backdrop-blur-md text-white px-3.5 py-2 rounded-2xl shadow-xl border border-slate-700/80 flex items-center gap-2.5 text-xs">
+          <div className="bg-slate-900/90 backdrop-blur-md text-white px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl sm:rounded-2xl shadow-xl border border-slate-700/80 flex items-center gap-2 text-xs">
             <DollarSign className="w-4 h-4 text-amber-400 shrink-0" />
             <div>
               <span className="text-[10px] text-slate-400 uppercase font-mono block">Freight Payment (Escrow)</span>

@@ -569,7 +569,7 @@ export default function BuyerDemandBoard({ user, token, apiBase, formatMoney, cu
 
                   {/* Quantity & Target Price Highlight Box with Live Market Comparison */}
                   <div className="p-3 bg-slate-50 rounded-xl mt-3 border border-slate-100 space-y-2">
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Required Volume</span>
                         <span className="text-base font-black text-slate-900 mt-0.5 block">
@@ -714,8 +714,8 @@ export default function BuyerDemandBoard({ user, token, apiBase, formatMoney, cu
       {/* MODAL 1: POST A REAL BUY REQUEST / TENDER                  */}
       {/* ========================================================= */}
       {showCreateModal && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-100 space-y-4 max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-4 sm:p-6 shadow-2xl border border-slate-100 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-start border-b border-slate-100 pb-3">
               <div>
                 <span className="text-[10px] font-mono text-teal-600 uppercase font-bold">Wholesale Reverse Tender</span>
@@ -831,7 +831,7 @@ export default function BuyerDemandBoard({ user, token, apiBase, formatMoney, cu
                 </select>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="font-bold text-slate-700 block mb-1">Required Volume ({createForm.unit || 'kg'}) *</label>
                   <input
@@ -954,8 +954,8 @@ export default function BuyerDemandBoard({ user, token, apiBase, formatMoney, cu
       {/* MODAL 2: SUBMIT SUPPLY BID (FOR FARMERS)                  */}
       {/* ========================================================= */}
       {biddingDemand && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4">
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-4 sm:p-6 shadow-2xl border border-slate-100 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-start border-b border-slate-100 pb-3">
               <div>
                 <span className="text-[10px] font-mono text-emerald-600 uppercase font-bold">Farmer Supply Offer</span>
@@ -986,7 +986,7 @@ export default function BuyerDemandBoard({ user, token, apiBase, formatMoney, cu
             </div>
 
             <form onSubmit={handleSubmitBid} className="space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="font-bold text-slate-700 block mb-1">You Can Supply ({biddingDemand.unit || 'kg'}) *</label>
                   <input
