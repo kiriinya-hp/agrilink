@@ -173,7 +173,7 @@ export default function PublicLanding({
   };
 
   return (
-    <div className="min-h-screen bg-[#faf9f5] text-slate-900 relative overflow-x-hidden font-['Plus_Jakarta_Sans',sans-serif] pb-20 md:pb-0">
+    <div className="min-h-screen bg-[#faf9f5] text-slate-900 relative overflow-x-hidden font-['Plus_Jakarta_Sans',sans-serif]">
       {/* Subtle Organic Ambient Glow */}
       <div
         aria-hidden="true"
@@ -622,24 +622,6 @@ export default function PublicLanding({
           </div>
         </section>
       </main>
-
-      {/* Sticky Mobile Bottom Action Bar (md:hidden) */}
-      <div className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-lg border-t border-emerald-900/10 px-4 py-2.5 flex items-center gap-2.5 shadow-lg">
-        <button
-          type="button"
-          onClick={onNavigateLogin}
-          className="flex-1 py-2.5 rounded-xl text-xs font-extrabold text-emerald-950 bg-emerald-50 border border-emerald-200"
-        >
-          Sign In
-        </button>
-        <button
-          type="button"
-          onClick={onNavigateRegister}
-          className="flex-[1.5] py-2.5 rounded-xl text-xs font-extrabold text-white bg-emerald-900 shadow-md"
-        >
-          Get Started Free →
-        </button>
-      </div>
 
       <footer className="relative z-10 border-t border-emerald-900/10 bg-white/70 py-7">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
