@@ -187,9 +187,11 @@ export default function PublicLanding({
       <header className="sticky top-0 z-30 bg-[#faf9f5]/85 backdrop-blur-xl border-b border-emerald-900/10">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
           <a href="#top" className="flex items-center gap-2.5">
-            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-emerald-900 flex items-center justify-center shadow-md shadow-emerald-900/20">
-              <Sprout className="w-5 h-5 text-emerald-300" />
-            </div>
+            <img
+              src="/agrishamba-logo.png"
+              alt="AgriShamba Logo"
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl object-contain bg-white p-0.5 border border-emerald-900/10 shadow-md shadow-emerald-900/15"
+            />
             <div>
               <span className="text-base sm:text-lg font-extrabold tracking-tight text-emerald-950">
                 AgriShamba
