@@ -129,7 +129,7 @@ export default function NotificationDrawer({
     if (!m) return;
     navigator.clipboard?.writeText(m[0]);
     setCopiedOtpId(id);
-    try { if (navigator?.vibrate) navigator.vibrate(30); } catch {}
+    try { if (navigator?.vibrate && navigator.userActivation?.hasBeenActive) navigator.vibrate(30); } catch {}
     setTimeout(() => setCopiedOtpId(null), 2000);
   };
 

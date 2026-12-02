@@ -157,7 +157,7 @@ export async function scheduleNativeNotification({ title, body, id = Date.now() 
   // Play audio chime and haptic vibration
   playNotificationChime(extra?.type || (safeTitle.toLowerCase().includes('alert') ? 'error' : 'success'));
   try {
-    if (typeof navigator !== 'undefined' && navigator.vibrate) {
+    if (typeof navigator !== 'undefined' && navigator.vibrate && navigator.userActivation?.hasBeenActive) {
       navigator.vibrate([80, 40, 80]);
     }
   } catch {}

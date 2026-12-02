@@ -50,7 +50,7 @@ export default function MobileNotificationPill({ notification, onOpenDrawer, onD
     // Play subtle audio chime & physical haptics
     try {
       playNotificationChime(notification.type);
-      if (typeof navigator !== 'undefined' && navigator.vibrate) {
+      if (typeof navigator !== 'undefined' && navigator.vibrate && navigator.userActivation?.hasBeenActive) {
         navigator.vibrate([70, 40, 70]);
       }
     } catch {}

@@ -3899,30 +3899,12 @@ function MainApp({ onReplayIntro }) {
 }
 
 export default function App() {
-  const [showIntro, setShowIntro] = useState(() => {
-    // If user is directly accessing secret admin portal, do not show intro
-    const isAdmin = new URLSearchParams(window.location.search).get('admin') === '1';
-    if (isAdmin) return false;
-    // Check if user already saw the intro in this browser session
-    return !(
-      sessionStorage.getItem('AgriShamba_intro_seen') || 
-      sessionStorage.getItem('agrilink_intro_seen') ||
-      sessionStorage.getItem('AgriShamba_intro_seen')
-    );
-  });
-
-  const handleIntroComplete = () => {
-    sessionStorage.setItem('AgriShamba_intro_seen', 'true');
-    setShowIntro(false);
-  };
-
   return (
     <>
-      {showIntro && <IntroVideoSplash onComplete={handleIntroComplete} />}
       <AuthProvider>
         <LanguageProvider>
           <CurrencyUnitProvider>
-            <MainApp onReplayIntro={() => setShowIntro(true)} />
+            <MainApp />
           </CurrencyUnitProvider>
         </LanguageProvider>
       </AuthProvider>
